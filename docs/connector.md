@@ -71,6 +71,13 @@ Gym app also cancels the keys on our side.
 | `add_exercise` | New exercise, unique name | write |
 | `update_exercise` | Change one. Built-ins get a personal copy | write, destructive |
 | `add_category` | New category (shared by everyone) | write |
+| `log_measurement` | Body measurement the person tells Claude: `weight_kg` (20 to 400), `body_fat_pct` (2 to 75), `waist_cm` (30 to 250) or any other kind. Today unless a date is given | write |
+| `measurements` | Body measurements, newest first, with their source (by hand or Apple Health) | read only |
+| `set_goal` | Goal for a measurement kind, an exercise's estimated 1RM, or workouts per week, with an optional date. Starts from the latest value. One active goal per metric | write |
+| `list_goals` | Goals with target, date, start, status and ids | read only |
+| `goal_progress` | Start, current, target, percent, 4-week trend, on pace or projected date, and chart points | read only |
+| `update_goal` | Change target, date (`none` clears it), start, note or status (active, achieved, dropped) | write, destructive |
+| `delete_goal` | Delete a goal (measurements and workouts stay) | write, destructive |
 
 **One gym visit is one workout.** `log_workout` adds to the newest workout on
 that day in the person's timezone, so Claude can log each exercise or set as
@@ -80,6 +87,18 @@ to that line's sets (up to 10). `new_workout: true` starts a separate one, and
 (in the text too, since some clients only pass the text to the model), which
 the editing tools take. Every editing tool checks the workout belongs to the
 signed-in person; someone else's ids get "Couldn't find that workout".
+
+**Goals and measurements** (design: [goals-and-diet.md](goals-and-diet.md)).
+Estimated 1RM is Epley, `weight × (1 + reps / 30)` (a single is the weight),
+best set per day in the person's timezone, counting the built-in exercise and
+the person's edited copy of it. Current is the latest day's best. Progress
+starts from the goal's start value (else the reading when it was set), the
+trend is the least-squares slope of the last 28 days (needs two readings at
+least 2 days apart), and "on pace" means that trend reaches the target by the
+end of the target date. Workouts per week counts the last 7 days. The iPhone
+app has the same rules in `GymCore/Goals.swift`, so both show the same numbers.
+Apple Health readings are imported by the iPhone app (source `apple_health`,
+keyed on the HealthKit sample id, so re-importing adds nothing).
 
 Exercises and categories can't be deleted through the connector. The rules are the same as the app
 and the voice coach (`gym-app/lib/mcp/logic.ts` is a port of
@@ -154,7 +173,8 @@ Bearer: the iPhone app's access token from `/api/native/session`.
 
 ## Going live
 
-1. Apply `gym-app/supabase/migrations/20261114_connector_oauth.sql` to the
+1. Apply `gym-app/supabase/migrations/20261114_connector_oauth.sql` and
+   `20261228_goals_measurements.sql` (goals, body measurements) to the
    production Supabase project.
 2. Vercel env: `AUTH_SECRET` (already set) signs the consent form. Optional:
    `AUTH_APPLE_ID` and `AUTH_APPLE_SECRET` to offer Apple (above). Also optional:

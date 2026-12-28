@@ -12,7 +12,9 @@ Use it to answer questions about the person's own workouts, and to log and fix t
 One gym visit is one workout. log_workout adds to the person's workout for that day if there is one, so log each exercise or set as they go; don't start a new workout unless they say it's a separate session.
 Before logging, read the entry back in one short sentence. Exercise names can be loose ("bench" for "Bench Press").
 To fix a mistake, get ids from workouts_on_date or recent_workouts, then use update_workout_entry, remove_workout_entry, change_workout_date, merge_workouts or delete_workout. Say what will change and get a yes before removing, deleting or merging.
-Dates are in the person's timezone; tools accept YYYY-MM-DD or day names like "monday" (the most recent one before today).`
+Dates are in the person's timezone; tools accept YYYY-MM-DD or day names like "monday" (the most recent one before today).
+Goals: set_goal for a body measurement (weight_kg, body_fat_pct, waist_cm or any other kind), an exercise's estimated 1RM (from logged sets, so no max test is needed), or workouts per week. Turn "by June" into a date yourself. Read the goal back and get a yes before saving. "How am I tracking?" is goal_progress.
+Body measurements: log_measurement for readings the person tells you ("I weighed 84.2 this morning"). Readings from Apple Health (smart scales) arrive through the iPhone app; don't log those again.`
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 const ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
@@ -189,6 +191,94 @@ export function createGymServer(tools: GymTools): McpServer {
     inputSchema: { name: z.string().min(1) },
     annotations: { title: 'Add a category', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ name }) => reply(await tools.addCategory(name)))
+
+  // Goals and body measurements ---------------------------------------------
+
+  const goalId = z.string().min(1).describe('Goal id from list_goals or goal_progress')
+
+  server.registerTool('log_measurement', {
+    title: 'Log a body measurement',
+    description: 'Saves one body measurement the person tells you, eg "I weighed 84.2 this morning" or "body fat 18.5%". Kinds: weight_kg, body_fat_pct, waist_cm, or any other name (loose names like "weight" or "body fat" work). Body fat is a percentage (18.5, not 0.185). Leave the date out for today.',
+    inputSchema: {
+      kind: z.string().min(1).describe('weight_kg, body_fat_pct, waist_cm, or another name, eg resting_heart_rate'),
+      value: z.number().describe('Kilograms for weight, percent for body fat, centimetres for waist'),
+      date: z.string().optional().describe('Leave out for today. Otherwise YYYY-MM-DD, "yesterday" or a day name.'),
+      note: z.string().max(500).optional(),
+      timezone,
+    },
+    annotations: { title: 'Log a body measurement', ...ADD },
+  }, async ({ kind, value, date, note, timezone }) => reply(await tools.logMeasurement({ kind, value, date, note }, timezone)))
+
+  server.registerTool('measurements', {
+    title: 'Body measurements',
+    description: 'Body measurements, newest first: weight, body fat and anything else logged by hand or imported from Apple Health, with where each came from.',
+    inputSchema: {
+      kind: z.string().optional().describe('Only this kind, eg weight_kg or "body fat". Leave out for all.'),
+      days: z.number().int().min(1).max(3650).optional().describe('How far back, in days (default 90)'),
+      limit: z.number().int().min(1).max(500).optional().describe('Most to return (default 50)'),
+      timezone,
+    },
+    annotations: { title: 'Body measurements', ...READ },
+  }, async ({ kind, days, limit, timezone }) => reply(await tools.measurements({ kind, days, limit }, timezone)))
+
+  server.registerTool('set_goal', {
+    title: 'Set a goal',
+    description: 'Saves a goal. metric is a body measurement kind (weight_kg, body_fat_pct, waist_cm, ...), exercise_1rm with an exercise (progress uses the estimated 1RM from logged sets: Epley, best set per day), or workouts_per_week. The start is the latest value on record unless given. One active goal per metric (and exercise). Read it back and get a yes first.',
+    inputSchema: {
+      metric: z.string().optional().describe('weight_kg, body_fat_pct, waist_cm, another measurement kind, exercise_1rm or workouts_per_week. Leave out with an exercise for a 1RM goal.'),
+      exercise: z.string().optional().describe('For exercise_1rm: the exercise, loose names work, eg "bench"'),
+      target: z.number().describe('Target value: kg for weight and 1RM, percent for body fat, cm for waist, count for workouts per week'),
+      target_date: z.string().optional().describe('YYYY-MM-DD. Leave out for no date.'),
+      start: z.number().optional().describe('Starting value, only if the person gives one. Default: the latest value on record.'),
+      note: z.string().max(500).optional(),
+      timezone,
+    },
+    annotations: { title: 'Set a goal', ...ADD },
+  }, async ({ metric, exercise, target, target_date, start, note, timezone }) =>
+    reply(await tools.setGoal({ metric, exercise, target, targetDate: target_date, start, note }, timezone)))
+
+  server.registerTool('list_goals', {
+    title: 'List goals',
+    description: "The person's goals with their target, date, start and status (active, achieved or dropped), and ids. Use goal_progress for how they're tracking.",
+    inputSchema: {
+      status: z.enum(['active', 'achieved', 'dropped', 'all']).optional().describe('Default all'),
+      timezone,
+    },
+    annotations: { title: 'List goals', ...READ },
+  }, async ({ status, timezone }) => reply(await tools.listGoals(status, timezone)))
+
+  server.registerTool('goal_progress', {
+    title: 'Goal progress',
+    description: 'How the person is tracking: for each active goal (or one goal), the start, current value, target, percent of the way, the trend over the last 4 weeks, whether it is on pace for its date, and a projected date. Current 1RM is estimated from the latest day of logged sets.',
+    inputSchema: {
+      goal_id: z.string().optional().describe('One goal (id from list_goals). Leave out for every active goal.'),
+      timezone,
+    },
+    annotations: { title: 'Goal progress', ...READ },
+  }, async ({ goal_id, timezone }) => reply(await tools.goalProgress(goal_id, timezone)))
+
+  server.registerTool('update_goal', {
+    title: 'Change a goal',
+    description: 'Changes a goal: its target, target date ("none" removes it), start, note, or status (achieved, dropped, or active again). Say what will change first.',
+    inputSchema: {
+      goal_id: goalId,
+      target: z.number().optional(),
+      target_date: z.string().optional().describe('YYYY-MM-DD, or "none" for no date'),
+      start: z.number().optional(),
+      status: z.enum(['active', 'achieved', 'dropped']).optional(),
+      note: z.string().max(500).optional(),
+      timezone,
+    },
+    annotations: { title: 'Change a goal', ...CHANGE },
+  }, async ({ goal_id, target, target_date, start, status, note, timezone }) =>
+    reply(await tools.updateGoal({ goalId: goal_id, target, targetDate: target_date, start, status, note }, timezone)))
+
+  server.registerTool('delete_goal', {
+    title: 'Delete a goal',
+    description: 'Deletes a goal. Measurements and workouts stay. This cannot be undone: read the goal back and get a clear yes first.',
+    inputSchema: { goal_id: goalId },
+    annotations: { title: 'Delete a goal', ...CHANGE },
+  }, async ({ goal_id }) => reply(await tools.deleteGoal(goal_id)))
 
   return server
 }

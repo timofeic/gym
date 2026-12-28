@@ -1,6 +1,6 @@
 import * as logic from './logic'
 import type { Exercise, LocalDate } from './logic'
-import type { Entry, GymRepo } from './repo'
+import type { Entry, GoalPatch, GoalRow, GoalStatus, GymRepo, MeasurementRow } from './repo'
 
 // What the connector can do. Framework free, so tests call it with a real or
 // fake repo. Mirrors agent/gym_agent/tools.py. Each method returns a short
@@ -20,6 +20,15 @@ function entryIssues(sets: number, reps: number, weight: number) {
 const DAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
 
 export type LogEntryInput = { exercise: string; sets: number; reps: number; weight: number }
+
+const METRIC_ALIASES: Record<string, string> = {
+  '1rm': logic.ONE_REP_MAX, e1rm: logic.ONE_REP_MAX, one_rep_max: logic.ONE_REP_MAX, '1_rep_max': logic.ONE_REP_MAX,
+  max: logic.ONE_REP_MAX, strength: logic.ONE_REP_MAX, exercise_1rm: logic.ONE_REP_MAX, estimated_1rm: logic.ONE_REP_MAX,
+  workouts: logic.WORKOUTS_PER_WEEK, workouts_per_week: logic.WORKOUTS_PER_WEEK, sessions_per_week: logic.WORKOUTS_PER_WEEK,
+  gym_sessions_per_week: logic.WORKOUTS_PER_WEEK, workouts_a_week: logic.WORKOUTS_PER_WEEK,
+}
+const GOAL_STATUSES: GoalStatus[] = ['active', 'achieved', 'dropped']
+const SOURCE_NAMES: Record<string, string> = { manual: 'logged by hand', apple_health: 'Apple Health' }
 
 export class GymTools {
   constructor(
@@ -452,6 +461,317 @@ export class GymTools {
     }
     await this.repo.updateExercise(ex.id, patch)
     return ok(`Updated ${finalName}.`, { name: finalName, copiedFromBuiltIn: false })
+  }
+
+  // Goals and body measurements ------------------------------------------------
+
+  private dayInput(day: string | undefined, tz: string): { d: logic.LocalDate; when?: Date } | null {
+    const today = logic.localDate(this.now(), tz)
+    if (!day?.trim()) return { d: today }
+    const d = this.resolveDay(day, tz)
+    if (!d) return null
+    // Midday local time keeps a past day on the right day in every view.
+    return { d, when: logic.isoDate(d) === logic.isoDate(today) ? undefined : logic.zonedTime(d.year, d.month, d.day, tz, 12) }
+  }
+
+  private measurementData(m: MeasurementRow, tz: string) {
+    return {
+      id: m.id, kind: m.kind, value: Number(m.value), unit: logic.metricUnit(m.kind),
+      date: logic.isoDate(logic.localDate(new Date(m.measured_at), tz)), measuredAt: m.measured_at,
+      source: m.source, note: m.note,
+    }
+  }
+
+  async logMeasurement(input: { kind: string; value: number; date?: string; note?: string }, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    const kind = logic.normalizeKind(String(input.kind ?? ''))
+    if (!kind) return problem('Not saved. Say what was measured, eg weight, body fat or waist.')
+    const value = Number(input.value)
+    const issues = logic.measurementIssues(kind, value)
+    if (issues.length) return problem(`Not saved. ${issues.join('; ')}.`)
+    const day = this.dayInput(input.date, tz)
+    if (!day) return problem(`Not saved. Give the date as year-month-day, like 2026-11-09, or a day name. ${this.dateLine(tz)}`)
+    if (logic.isoDate(day.d) > logic.isoDate(logic.localDate(this.now(), tz))) return problem("Not saved. That date hasn't happened yet.")
+    const row = await this.repo.insertMeasurement({
+      kind, value, ...(day.when ? { measured_at: day.when.toISOString() } : {}), note: input.note?.trim() || null,
+    })
+    const label = logic.metricLabel(kind).toLowerCase()
+    const when = logic.friendlyDate(new Date(row.measured_at), tz, this.now())
+    return ok(`Saved ${label} ${logic.fmtValue(value, kind)} for ${when.charAt(0).toLowerCase()}${when.slice(1)}.\n  id: measurement ${row.id}`, this.measurementData(row, tz))
+  }
+
+  async measurements(input: { kind?: string; days?: number; limit?: number }, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    const kind = input.kind?.trim() ? logic.normalizeKind(input.kind) : undefined
+    const days = Math.max(1, Math.min(Math.trunc(input.days ?? 90) || 90, 3650))
+    const limit = Math.max(1, Math.min(Math.trunc(input.limit ?? 50) || 50, 500))
+    const since = new Date(this.now().getTime() - days * 86_400_000)
+    const rows = await this.repo.measurements({ kind, since, limit })
+    const what = kind ? logic.metricLabel(kind).toLowerCase() : 'body measurements'
+    if (!rows.length) {
+      return ok(`No ${what} in the last ${days} days. ${this.dateLine(tz)}`, { measurements: [] })
+    }
+    const now = this.now()
+    const lines = rows.map(m =>
+      `${logic.friendlyDate(new Date(m.measured_at), tz, now)}: ${logic.metricLabel(m.kind)} ${logic.fmtValue(Number(m.value), m.kind)} (${SOURCE_NAMES[m.source] ?? m.source}) id ${m.id}`)
+    return ok(`${lines.join('\n')}\n${this.dateLine(tz)}`, { measurements: rows.map(m => this.measurementData(m, tz)) })
+  }
+
+  private metricOf(text: string): string {
+    const k = logic.normalizeKind(text)
+    return METRIC_ALIASES[k] ?? k
+  }
+
+  /** The goal's exercise and every version of it (a built-in and the person's edited copy log under different ids). */
+  private async exerciseFamily(exerciseId: string) {
+    const all = await this.repo.allExercises()
+    const ex = all.find(e => e.id === exerciseId)
+    const root = ex?.parent_exercise_id ?? exerciseId
+    const family = all.filter(e => e.id === root || e.parent_exercise_id === root)
+    const shown = logic.visibleExercises(family, this.repo.userId)[0] ?? ex
+    return { ids: [...new Set([exerciseId, ...family.map(e => e.id)])], name: shown?.name ?? null }
+  }
+
+  /** The metric's history, oldest first, and the exercise name for 1RM goals. */
+  private async series(metric: string, exerciseId: string | null, tz: string): Promise<{ points: logic.Point[]; exerciseName: string | null }> {
+    if (metric === logic.ONE_REP_MAX && exerciseId) {
+      const { ids, name } = await this.exerciseFamily(exerciseId)
+      const sets = (await Promise.all(ids.map(id => this.repo.exerciseHistory(id)))).flat()
+      return { points: logic.oneRepMaxSeries(sets, tz), exerciseName: name }
+    }
+    if (metric === logic.WORKOUTS_PER_WEEK) {
+      const now = this.now()
+      const rows = await this.repo.workoutsBetween(new Date(now.getTime() - 26 * 7 * 86_400_000), new Date(now.getTime() + 86_400_000))
+      return { points: logic.workoutsPerWeekSeries(rows.map(r => r.date), now, tz), exerciseName: null }
+    }
+    const rows = await this.repo.measurements({ kind: metric, limit: 5000 })
+    return {
+      points: rows.map(m => ({ date: new Date(m.measured_at), value: Number(m.value) })).reverse(),
+      exerciseName: null,
+    }
+  }
+
+  private targetIssues(metric: string, target: number): string[] {
+    if (!Number.isFinite(target)) return ['the target must be a number']
+    if (metric === logic.ONE_REP_MAX) return target > 0 && target <= 1000 ? [] : ['a 1RM target must be between 1 and 1000 kg']
+    if (metric === logic.WORKOUTS_PER_WEEK) return target >= 1 && target <= 14 ? [] : ['workouts per week must be between 1 and 14']
+    return logic.measurementIssues(metric, target).map(i => `target ${i}`)
+  }
+
+  private goalData(g: GoalRow, exerciseName: string | null, tz: string) {
+    return {
+      id: g.id, metric: g.metric, label: logic.metricLabel(g.metric, exerciseName), unit: logic.metricUnit(g.metric),
+      exercise: exerciseName, exerciseId: g.exercise_id,
+      start: g.start_value === null ? null : Number(g.start_value), target: Number(g.target_value),
+      targetDate: g.target_date, status: g.status, note: g.note,
+      startedOn: logic.isoDate(logic.localDate(new Date(g.started_at), tz)), achievedAt: g.achieved_at,
+    }
+  }
+
+  private goalLine(g: GoalRow, exerciseName: string | null) {
+    const label = logic.metricLabel(g.metric, exerciseName)
+    const target = `${logic.fmtValue(Number(g.target_value), g.metric)}${g.target_date ? ` by ${g.target_date}` : ''}`
+    const from = g.start_value === null ? '' : `, from ${logic.fmtValue(Number(g.start_value), g.metric)}`
+    const status = g.status === 'active' ? '' : ` (${g.status})`
+    return `${label}: ${target}${from}${status}. id ${g.id}`
+  }
+
+  private async exerciseNames(goals: GoalRow[]) {
+    const names = new Map<string, string | null>()
+    for (const g of goals) {
+      if (g.exercise_id && !names.has(g.exercise_id)) names.set(g.exercise_id, (await this.exerciseFamily(g.exercise_id)).name)
+    }
+    return (g: GoalRow) => (g.exercise_id ? names.get(g.exercise_id) ?? null : null)
+  }
+
+  private async ownGoal(id: string) {
+    const g = await this.repo.getGoal(String(id ?? ''))
+    return g && g.user_id === this.repo.userId ? g : null
+  }
+
+  private checkTargetDate(text: string | undefined | null, tz: string): { date: string | null; error?: string } {
+    if (text === undefined || text === null || !String(text).trim() || /^(none|no date|clear|null)$/i.test(String(text).trim())) return { date: null }
+    const d = logic.parseIsoDate(String(text))
+    if (!d) return { date: null, error: `Give the target date as year-month-day, like 2027-06-30. ${this.dateLine(tz)}` }
+    if (logic.isoDate(d) < logic.isoDate(logic.localDate(this.now(), tz))) return { date: null, error: `The target date has already passed. ${this.dateLine(tz)}` }
+    return { date: logic.isoDate(d) }
+  }
+
+  async setGoal(input: {
+    metric?: string; exercise?: string; target: number; targetDate?: string; start?: number; note?: string
+  }, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    let metric = input.metric?.trim() ? this.metricOf(input.metric) : input.exercise?.trim() ? logic.ONE_REP_MAX : ''
+    if (!metric) return problem('Not saved. Say what the goal is for: a body measurement like weight_kg or body_fat_pct, exercise_1rm with an exercise, or workouts_per_week.')
+    let exerciseId: string | null = null
+    if (metric === logic.ONE_REP_MAX) {
+      if (!input.exercise?.trim()) return problem('Not saved. A 1RM goal needs an exercise, eg "bench press".')
+      const { ex, why } = await this.resolve(input.exercise)
+      if (!ex) return problem(`Not saved. ${why}`)
+      exerciseId = ex.id
+    }
+    if (!/^[a-z][a-z0-9_]{0,39}$/.test(metric)) metric = ''
+    if (!metric) return problem('Not saved. That metric name is not usable; try weight_kg, body_fat_pct or waist_cm.')
+    const target = Number(input.target)
+    const issues = this.targetIssues(metric, target)
+    if (issues.length) return problem(`Not saved. ${issues.join('; ')}.`)
+    const date = this.checkTargetDate(input.targetDate, tz)
+    if (date.error) return problem(`Not saved. ${date.error}`)
+
+    const existing = (await this.repo.goals()).find(g => g.status === 'active' && g.metric === metric && (g.exercise_id ?? null) === exerciseId)
+    if (existing) {
+      const names = await this.exerciseNames([existing])
+      return problem(`Not saved. There's already an active goal for this: ${this.goalLine(existing, names(existing))} Use update_goal to change it.`)
+    }
+
+    const { points, exerciseName } = await this.series(metric, exerciseId, tz)
+    let start: number | null = null
+    if (input.start !== undefined && input.start !== null) {
+      start = Number(input.start)
+      const startIssues = metric === logic.ONE_REP_MAX || metric === logic.WORKOUTS_PER_WEEK ? (Number.isFinite(start) && start >= 0 ? [] : ['start must be 0 or more']) : logic.measurementIssues(metric, start)
+      if (startIssues.length) return problem(`Not saved. ${startIssues.join('; ')}.`)
+    } else if (points.length) {
+      start = logic.round1(points[points.length - 1].value)
+    }
+    const row = await this.repo.insertGoal({
+      metric, exercise_id: exerciseId, start_value: start, target_value: target, target_date: date.date, note: input.note?.trim() || null,
+    })
+    const startText = start === null
+      ? ` No ${logic.metricLabel(metric, exerciseName).toLowerCase()} on record yet, so it starts from the first one logged.`
+      : ''
+    return ok(`Saved the goal. ${this.goalLine(row, exerciseName)}${startText}`, { goal: this.goalData(row, exerciseName, tz) })
+  }
+
+  async listGoals(status?: string, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    let goals = await this.repo.goals()
+    const want = status?.trim().toLowerCase()
+    if (want && want !== 'all') {
+      if (!GOAL_STATUSES.includes(want as GoalStatus)) return problem('status must be active, achieved, dropped or all.')
+      goals = goals.filter(g => g.status === want)
+    }
+    const order = (g: GoalRow) => GOAL_STATUSES.indexOf(g.status)
+    goals = [...goals].sort((a, b) => order(a) - order(b))
+    if (!goals.length) return ok(want && want !== 'all' ? `No ${want} goals.` : 'No goals yet.', { goals: [] })
+    const names = await this.exerciseNames(goals)
+    return ok(`Goals:\n${goals.map(g => this.goalLine(g, names(g))).join('\n')}\n${this.dateLine(tz)}`, {
+      goals: goals.map(g => this.goalData(g, names(g), tz)),
+    })
+  }
+
+  async updateGoal(input: {
+    goalId: string; target?: number; targetDate?: string | null; status?: string; note?: string; start?: number
+  }, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    const g = await this.ownGoal(input.goalId)
+    if (!g) return problem("Couldn't find that goal. Use list_goals to get its id.")
+    const patch: GoalPatch = {}
+    if (input.target !== undefined) {
+      const issues = this.targetIssues(g.metric, Number(input.target))
+      if (issues.length) return problem(`Not changed. ${issues.join('; ')}.`)
+      patch.target_value = Number(input.target)
+    }
+    if (input.targetDate !== undefined) {
+      const date = this.checkTargetDate(input.targetDate, tz)
+      if (date.error) return problem(`Not changed. ${date.error}`)
+      patch.target_date = date.date
+    }
+    if (input.start !== undefined) {
+      const start = Number(input.start)
+      if (!Number.isFinite(start) || start < 0) return problem('Not changed. start must be 0 or more.')
+      patch.start_value = start
+    }
+    if (input.status !== undefined) {
+      const st = String(input.status).trim().toLowerCase() as GoalStatus
+      if (!GOAL_STATUSES.includes(st)) return problem('Not changed. status must be active, achieved or dropped.')
+      patch.status = st
+      patch.achieved_at = st === 'achieved' ? (g.achieved_at ?? this.now().toISOString()) : null
+    }
+    if (input.note !== undefined) patch.note = input.note.trim() || null
+    if (!Object.keys(patch).length) return problem('Nothing to change.')
+    const updated = await this.repo.updateGoal(g.id, patch)
+    if (!updated) return problem("Couldn't find that goal. Use list_goals to get its id.")
+    const names = await this.exerciseNames([updated])
+    return ok(`Changed. ${this.goalLine(updated, names(updated))}`, { goal: this.goalData(updated, names(updated), tz) })
+  }
+
+  async deleteGoal(goalId: string): Promise<ToolResult> {
+    const g = await this.ownGoal(goalId)
+    if (!g) return problem("Couldn't find that goal. Use list_goals to get its id.")
+    const names = await this.exerciseNames([g])
+    const line = this.goalLine(g, names(g))
+    if (!(await this.repo.deleteGoal(g.id))) return problem("Couldn't find that goal. Use list_goals to get its id.")
+    return ok(`Deleted the goal: ${line}`, { goalId: g.id, deleted: true })
+  }
+
+  private progressText(label: string, metric: string, p: logic.GoalProgress, targetDate: string | null, status: GoalStatus) {
+    const fmt = (v: number) => logic.fmtValue(v, metric)
+    if (p.current === null) {
+      const how = metric === logic.ONE_REP_MAX ? 'Log a workout with this exercise' : metric === logic.WORKOUTS_PER_WEEK ? 'Log a workout' : 'Log one with log_measurement, or import from Apple Health in the app'
+      return `${label}: nothing logged yet; target ${fmt(p.target)}${targetDate ? ` by ${targetDate}` : ''}. ${how}.`
+    }
+    let text = `${label}: ${fmt(p.start ?? p.current)} → ${fmt(p.current)} of ${fmt(p.target)} (${p.percent}%)`
+    const unit = logic.metricUnit(metric)
+    if (p.trendPerWeek !== null) {
+      const t = p.trendPerWeek
+      text += t === 0 ? ', flat over the last 4 weeks' : `, ${t > 0 ? 'up' : 'down'} ${Math.abs(t)}${unit === '%' ? ' points' : unit ? ` ${unit}` : ''} a week over the last 4 weeks`
+    }
+    const per = (v: number) => `${Math.abs(v)}${unit === '%' ? ' points' : unit ? ` ${unit}` : ''} a week`
+    switch (p.pace) {
+      case 'reached':
+        text += status === 'achieved' ? '. Achieved.' : '. Target reached: mark it achieved with update_goal if the person agrees.'
+        break
+      case 'on_pace':
+        text += targetDate ? `. On pace for ${targetDate} (projected ${p.projectedDate}).` : `. Projected to get there by ${p.projectedDate}.`
+        break
+      case 'behind':
+        text += `. Behind: projected ${p.projectedDate}${p.neededPerWeek !== null ? `; needs ${per(p.neededPerWeek)} to make ${targetDate}` : `, after the ${targetDate} target date`}.`
+        break
+      case 'not_moving':
+        text += `. Not heading towards the target over the last 4 weeks${p.neededPerWeek !== null ? `; needs ${per(p.neededPerWeek)} to make ${targetDate}` : ''}.`
+        break
+      case 'not_enough_data':
+        text += `. Not enough readings in the last 4 weeks for a trend${p.neededPerWeek !== null ? `; needs ${per(p.neededPerWeek)} to make ${targetDate}` : ''}.`
+        break
+    }
+    return text
+  }
+
+  /** Progress for one goal, or every active goal. */
+  async goalProgress(goalId?: string, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    let goals: GoalRow[]
+    if (goalId?.trim()) {
+      const g = await this.ownGoal(goalId)
+      if (!g) return problem("Couldn't find that goal. Use list_goals to get its id.")
+      goals = [g]
+    } else {
+      goals = (await this.repo.goals()).filter(g => g.status === 'active')
+      if (!goals.length) return ok('No active goals. Set one with set_goal.', { goals: [] })
+    }
+    const now = this.now()
+    const out = []
+    const lines = []
+    for (const g of goals) {
+      const { points, exerciseName } = await this.series(g.metric, g.exercise_id, tz)
+      const startedAt = new Date(g.started_at)
+      const p = logic.goalProgress({
+        startValue: g.start_value === null ? null : Number(g.start_value), targetValue: Number(g.target_value),
+        targetDate: g.target_date, startedAt, points, now, tz,
+      })
+      const label = logic.metricLabel(g.metric, exerciseName)
+      lines.push(`${this.progressText(label, g.metric, p, g.target_date, g.status)} id ${g.id}`)
+      // Enough history for a chart: from 4 weeks before the goal was set.
+      const from = Math.min(startedAt.getTime(), now.getTime()) - logic.TREND_DAYS * 86_400_000
+      const shown = p.points.filter(pt => pt.date.getTime() >= from).slice(-200)
+      out.push({
+        ...this.goalData(g, exerciseName, tz),
+        start: p.start, current: p.current, percent: p.percent, reached: p.reached,
+        trendPerWeek: p.trendPerWeek, pace: p.pace, projectedDate: p.projectedDate, neededPerWeek: p.neededPerWeek,
+        points: shown.map(pt => ({ date: logic.isoDate(logic.localDate(pt.date, tz)), value: logic.round1(pt.value) })),
+      })
+    }
+    return ok(`${lines.join('\n')}\n${this.dateLine(tz)}`, { goals: out })
   }
 
   async addCategory(name: string): Promise<ToolResult> {

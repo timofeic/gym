@@ -11,6 +11,36 @@ export type Category = { id: string; name: string }
 export type Entry = { exercise_id: string; sets: number; reps: number; weight: number }
 export type EntryRow = Entry & { id: string; workout_id: string; workouts: { id: string; user_id: string; date: string } | null }
 
+export type GoalStatus = 'active' | 'achieved' | 'dropped'
+export type GoalRow = {
+  id: string
+  user_id: string
+  metric: string
+  exercise_id: string | null
+  start_value: number | string | null
+  target_value: number | string
+  target_date: string | null
+  status: GoalStatus
+  note: string | null
+  started_at: string
+  achieved_at: string | null
+  created_at: string
+  updated_at: string
+}
+export type NewGoal = Pick<GoalRow, 'metric' | 'exercise_id' | 'target_date' | 'note'> & { start_value: number | null; target_value: number }
+export type GoalPatch = Partial<Pick<GoalRow, 'target_date' | 'status' | 'note' | 'achieved_at'>> & { target_value?: number; start_value?: number }
+
+export type MeasurementRow = {
+  id: string
+  user_id: string
+  kind: string
+  value: number | string
+  measured_at: string
+  source: 'manual' | 'apple_health'
+  source_sample_id: string | null
+  note: string | null
+}
+
 export interface GymRepo {
   userId: string
   allExercises(): Promise<Exercise[]>
@@ -32,6 +62,15 @@ export interface GymRepo {
   setWorkoutDate(id: string, when: Date): Promise<void>
   deleteWorkout(id: string): Promise<void>
   moveEntries(fromWorkoutIds: string[], toWorkoutId: string): Promise<void>
+  // Goals and body measurements. Row level security again keeps these to the person.
+  goals(): Promise<GoalRow[]>
+  getGoal(id: string): Promise<GoalRow | null>
+  insertGoal(row: NewGoal): Promise<GoalRow>
+  updateGoal(id: string, patch: GoalPatch): Promise<GoalRow | null>
+  deleteGoal(id: string): Promise<boolean>
+  /** Newest first. */
+  measurements(opts: { kind?: string; since?: Date; limit?: number }): Promise<MeasurementRow[]>
+  insertMeasurement(row: { kind: string; value: number; measured_at?: string; note?: string | null }): Promise<MeasurementRow>
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -134,6 +173,35 @@ export async function supabaseRepo(opts: {
     },
     async moveEntries(fromWorkoutIds, toWorkoutId) {
       must(await db.from('workout_exercises').update({ workout_id: toWorkoutId }).in('workout_id', fromWorkoutIds))
+    },
+    async goals() {
+      return must(await db.from('goals').select('*').order('created_at'))
+    },
+    async getGoal(id) {
+      if (!isUuid(id)) return null
+      return must(await db.from('goals').select('*').eq('id', id).maybeSingle())
+    },
+    async insertGoal(row) {
+      return must(await db.from('goals').insert({ ...row, user_id: userId }).select('*').single())
+    },
+    async updateGoal(id, patch) {
+      if (!isUuid(id)) return null
+      const rows = must(await db.from('goals').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id).select('*')) as GoalRow[]
+      return rows[0] ?? null
+    },
+    async deleteGoal(id) {
+      if (!isUuid(id)) return false
+      const rows = must(await db.from('goals').delete().eq('id', id).select('id')) as { id: string }[]
+      return rows.length > 0
+    },
+    async measurements({ kind, since, limit }) {
+      let q = db.from('body_measurements').select('*')
+      if (kind) q = q.eq('kind', kind)
+      if (since) q = q.gte('measured_at', since.toISOString())
+      return must(await q.order('measured_at', { ascending: false }).limit(limit ?? 1000))
+    },
+    async insertMeasurement(row) {
+      return must(await db.from('body_measurements').insert({ ...row, user_id: userId, source: 'manual' }).select('*').single())
     },
   }
 }
