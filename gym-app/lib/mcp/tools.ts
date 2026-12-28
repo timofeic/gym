@@ -544,7 +544,8 @@ export class GymTools {
       const rows = await this.repo.workoutsBetween(new Date(now.getTime() - 26 * 7 * 86_400_000), new Date(now.getTime() + 86_400_000))
       return { points: logic.workoutsPerWeekSeries(rows.map(r => r.date), now, tz), exerciseName: null }
     }
-    const rows = await this.repo.measurements({ kind: metric, limit: 5000 })
+    // Newest first: the server returns at most 1000 rows, and these are the ones progress needs.
+    const rows = await this.repo.measurements({ kind: metric, limit: 1000 })
     return {
       points: rows.map(m => ({ date: new Date(m.measured_at), value: Number(m.value) })).reverse(),
       exerciseName: null,
@@ -584,6 +585,14 @@ export class GymTools {
     return (g: GoalRow) => (g.exercise_id ? names.get(g.exercise_id) ?? null : null)
   }
 
+  /** Another active goal on the same metric. For 1RM goals the whole exercise family counts: a built-in and the person's edited copy are one lift. */
+  private async activeClash(metric: string, exerciseId: string | null, ignoring?: string): Promise<GoalRow | null> {
+    const family = exerciseId ? new Set((await this.exerciseFamily(exerciseId)).ids) : null
+    return (await this.repo.goals()).find(g =>
+      g.status === 'active' && g.metric === metric && g.id !== ignoring &&
+      (family ? g.exercise_id !== null && family.has(g.exercise_id) : g.exercise_id === null)) ?? null
+  }
+
   private async ownGoal(id: string) {
     const g = await this.repo.getGoal(String(id ?? ''))
     return g && g.user_id === this.repo.userId ? g : null
@@ -618,7 +627,7 @@ export class GymTools {
     const date = this.checkTargetDate(input.targetDate, tz)
     if (date.error) return problem(`Not saved. ${date.error}`)
 
-    const existing = (await this.repo.goals()).find(g => g.status === 'active' && g.metric === metric && (g.exercise_id ?? null) === exerciseId)
+    const existing = await this.activeClash(metric, exerciseId)
     if (existing) {
       const names = await this.exerciseNames([existing])
       return problem(`Not saved. There's already an active goal for this: ${this.goalLine(existing, names(existing))} Use update_goal to change it.`)
@@ -684,6 +693,13 @@ export class GymTools {
     if (input.status !== undefined) {
       const st = String(input.status).trim().toLowerCase() as GoalStatus
       if (!GOAL_STATUSES.includes(st)) return problem('Not changed. status must be active, achieved or dropped.')
+      if (st === 'active' && g.status !== 'active') {
+        const other = await this.activeClash(g.metric, g.exercise_id, g.id)
+        if (other) {
+          const names = await this.exerciseNames([other])
+          return problem(`Not changed. There's already an active goal for this: ${this.goalLine(other, names(other))} Mark that one achieved or dropped first, or change its target with update_goal.`)
+        }
+      }
       patch.status = st
       patch.achieved_at = st === 'achieved' ? (g.achieved_at ?? this.now().toISOString()) : null
     }

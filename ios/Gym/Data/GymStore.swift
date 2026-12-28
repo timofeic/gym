@@ -59,23 +59,41 @@ struct GymStore: Sendable {
     }
 
     enum DeleteError: ExplainedError {
-        case usedInWorkouts
+        case usedInWorkouts, usedInGoals
         var title: String { "Can't delete this exercise" }
-        var errorDescription: String? { "This exercise is in past workouts, so it can't be deleted." }
+        var errorDescription: String? {
+            switch self {
+            case .usedInWorkouts: "This exercise is in past workouts, so it can't be deleted."
+            case .usedInGoals: "This exercise has a 1RM goal. Delete that goal first, on the Goals tab."
+            }
+        }
     }
 
+    /// Deletes a custom exercise. One a goal uses isn't deleted (the database
+    /// refuses too), so a goal never disappears with its exercise.
     func deleteExercise(_ exercise: Exercise) async throws {
+        try await refuseIfInWorkouts(exercise)
+        if exercise.parentExerciseId == nil {
+            struct GoalRef: Decodable { let id: UUID }
+            let goals: [GoalRef] = try await db.from("goals").select("id")
+                .eq("exercise_id", value: exercise.id).limit(1).execute().value
+            if !goals.isEmpty { throw DeleteError.usedInGoals }
+        }
+        try await db.from("exercises").delete().eq("id", value: exercise.id).execute()
+    }
+
+    /// Deleting an edited copy brings back the built-in it came from. Goals on
+    /// the copy move to the built-in (a trigger in the database does it).
+    func resetToDefault(_ exercise: Exercise) async throws {
+        guard exercise.parentExerciseId != nil else { return }
+        try await deleteExercise(exercise)
+    }
+
+    private func refuseIfInWorkouts(_ exercise: Exercise) async throws {
         struct Ref: Decodable { let workout_id: UUID }
         let uses: [Ref] = try await db.from("workout_exercises").select("workout_id")
             .eq("exercise_id", value: exercise.id).limit(1).execute().value
         if !uses.isEmpty { throw DeleteError.usedInWorkouts }
-        try await db.from("exercises").delete().eq("id", value: exercise.id).execute()
-    }
-
-    /// Deleting an edited copy brings back the built-in it came from.
-    func resetToDefault(_ exercise: Exercise) async throws {
-        guard exercise.parentExerciseId != nil else { return }
-        try await deleteExercise(exercise)
     }
 
     func addCategory(_ name: String) async throws {
@@ -185,9 +203,18 @@ struct GymStore: Sendable {
         try await db.from("goals").select().order("created_at").execute().value
     }
 
+    /// The newest readings, returned oldest first. Read newest first, a page
+    /// at a time, because the server returns at most 1000 rows a request:
+    /// asking oldest first with one big limit dropped the newest readings once
+    /// Apple Health had imported more than that. 10,000 is years of daily
+    /// weigh-ins, more than any screen shows.
     func measurements() async throws -> [BodyMeasurement] {
-        try await db.from("body_measurements").select("id, kind, value, measured_at, source, source_sample_id, note")
-            .order("measured_at").limit(10_000).execute().value
+        let db = db
+        let newestFirst: [BodyMeasurement] = try await Paging.collect(pageSize: 1000, maxRows: 10_000) { from, to in
+            try await db.from("body_measurements").select("id, kind, value, measured_at, source, source_sample_id, note")
+                .order("measured_at", ascending: false).order("id").range(from: from, to: to).execute().value
+        }
+        return newestFirst.reversed()
     }
 
     /// Every field a goal's editor can change. Nil dates and notes are sent as

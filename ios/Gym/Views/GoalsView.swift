@@ -258,6 +258,11 @@ struct GoalDetailView: View {
     }
 
     private func setStatus(_ goal: Goal, _ status: GoalStatus) async {
+        if status == .active, let other = GoalMath.reactivationClash(goal, in: model.goals, exercises: model.exercises) {
+            model.errorTitle = "Can't make this goal active"
+            model.error = "There's already an active goal for \(model.label(for: other)) (target \(Metric.format(other.targetValue, other.metric))). Mark that one achieved or drop it first."
+            return
+        }
         var g = goal
         g.status = status
         g.achievedAt = status == .achieved ? (goal.achievedAt ?? Date()) : nil
@@ -402,8 +407,8 @@ struct GoalEditor: View {
 
     private func fill() {
         guard let g = editingGoal else { return }
-        target = g.targetValue.kg
-        start = g.startValue?.kg ?? ""
+        target = NumberText.format(g.targetValue)
+        start = g.startValue.map { NumberText.format($0) } ?? ""
         note = g.note ?? ""
         if let d = g.targetDate, let parsed = GoalMath.date(fromISO: d, calendar: model.calendar) {
             hasDate = true
@@ -411,9 +416,7 @@ struct GoalEditor: View {
         }
     }
 
-    private func number(_ text: String) -> Double? {
-        Double(text.replacingOccurrences(of: ",", with: ".").trimmingCharacters(in: .whitespaces))
-    }
+    private func number(_ text: String) -> Double? { NumberText.parse(text) }
 
     private func save() async {
         guard let t = number(target) else { problem = "Enter a target."; return }
@@ -434,7 +437,7 @@ struct GoalEditor: View {
         } else {
             if kind == .oneRepMax && exerciseId == nil { problem = "Choose an exercise."; return }
             let ex = kind == .oneRepMax ? exerciseId : nil
-            if GoalMath.clash(metric: kind.metric, exerciseId: ex, in: model.goals) != nil {
+            if GoalMath.clash(metric: kind.metric, exerciseId: ex, in: model.goals, exercises: model.exercises) != nil {
                 problem = "There's already an active goal for this. Edit that one instead."
                 return
             }

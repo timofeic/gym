@@ -30,16 +30,22 @@ final class HealthImporter {
 
     func disconnect(for userId: UUID) {
         defaults.removeObject(forKey: key("connected", userId))
-        defaults.removeObject(forKey: key("lastImport", userId))
+        defaults.removeObject(forKey: key("lastImport", userId)) // the old single date, before it was kept per kind
+        for kind in HealthReading.Kind.allCases { defaults.removeObject(forKey: lastImportKey(kind, userId)) }
     }
 
-    /// Samples since the last import (minus a month, to catch late syncs), or
-    /// everything the first time or when `full`.
+    private func lastImportKey(_ kind: HealthReading.Kind, _ userId: UUID) -> String { key("lastImport.\(kind.rawValue)", userId) }
+
+    /// For each kind: samples since its last import (minus a month, to catch
+    /// late syncs), or everything when `full` or when that kind has never
+    /// returned samples. HealthKit reports denied access as no samples, so
+    /// until samples come back each import reads the whole history; once
+    /// access is granted in Settings, the next import gets all of it.
     func readings(for userId: UUID, full: Bool = false) async throws -> [HealthReading] {
-        let last = full ? nil : defaults.object(forKey: key("lastImport", userId)) as? Date
-        let since = last?.addingTimeInterval(-30 * 86_400)
         var out: [HealthReading] = []
         for (type, kind, unit) in types {
+            let last = defaults.object(forKey: lastImportKey(kind, userId)) as? Date
+            let since = HealthImport.queryStart(lastImport: last, full: full)
             let predicate = since.map { HKQuery.predicateForSamples(withStart: $0, end: nil) }
             let descriptor = HKSampleQueryDescriptor(
                 predicates: [.quantitySample(type: type, predicate: predicate)],
@@ -52,7 +58,9 @@ final class HealthImporter {
         return out
     }
 
-    func markImported(for userId: UUID, at date: Date = Date()) {
-        defaults.set(date, forKey: key("lastImport", userId))
+    /// Records the import for the kinds that returned samples, and only those.
+    /// `date` should be when the read started, so nothing added meanwhile is missed.
+    func markImported(_ readings: [HealthReading], for userId: UUID, at date: Date) {
+        for kind in HealthImport.importedKinds(readings) { defaults.set(date, forKey: lastImportKey(kind, userId)) }
     }
 }

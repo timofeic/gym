@@ -315,9 +315,21 @@ public enum GoalMath {
         goal.status == .active && progress.reached ? .achieved : goal.status
     }
 
-    /// An active goal already set for this metric (and exercise).
-    public static func clash(metric: String, exerciseId: UUID?, in goals: [Goal], ignoring: UUID? = nil) -> Goal? {
-        goals.first { $0.status == .active && $0.metric == metric && $0.exerciseId == exerciseId && $0.id != ignoring }
+    /// An active goal already set for this metric (and exercise). A built-in
+    /// exercise and the person's edited copy are the same lift, so a goal on
+    /// either counts. `exercises` is the person's library.
+    public static func clash(metric: String, exerciseId: UUID?, in goals: [Goal], exercises: [Exercise], ignoring: UUID? = nil) -> Goal? {
+        let family: Set<UUID>? = exerciseId.map { Set(exerciseFamily($0, in: exercises)) }
+        return goals.first { g in
+            guard g.status == .active, g.metric == metric, g.id != ignoring else { return false }
+            guard let family else { return g.exerciseId == nil }
+            return g.exerciseId.map(family.contains) ?? false
+        }
+    }
+
+    /// The other active goal that stops this achieved or dropped goal being made active again.
+    public static func reactivationClash(_ goal: Goal, in goals: [Goal], exercises: [Exercise]) -> Goal? {
+        clash(metric: goal.metric, exerciseId: goal.exerciseId, in: goals, exercises: exercises, ignoring: goal.id)
     }
 
     /// The person's exercise names for the goal's exercise (their copy if they have one).
@@ -368,7 +380,7 @@ public enum GoalMath {
 
 /// One sample read from HealthKit, before it becomes a measurement.
 public struct HealthReading: Hashable, Sendable {
-    public enum Kind: Sendable { case bodyMass, bodyFatFraction }
+    public enum Kind: String, Sendable, CaseIterable { case bodyMass, bodyFatFraction }
     public var sampleId: UUID
     public var kind: Kind
     /// Kilograms for body mass; a fraction (0.185) for body fat, as HealthKit stores it.
@@ -396,6 +408,23 @@ public struct NewMeasurement: Encodable, Hashable, Sendable {
 
 public enum HealthImport {
     public static let source = "apple_health"
+    /// How far before the last import an incremental import looks, to catch late syncs.
+    public static let lookback: TimeInterval = 30 * 86_400
+
+    /// Where a read from HealthKit starts: everything when `full` or when this
+    /// kind has never returned samples, otherwise a month before the last import.
+    public static func queryStart(lastImport: Date?, full: Bool) -> Date? {
+        guard !full, let lastImport else { return nil }
+        return lastImport.addingTimeInterval(-lookback)
+    }
+
+    /// The kinds that returned samples. Only these count as imported:
+    /// HealthKit reports denied read access as no samples, so a kind that
+    /// came back empty is read in full again next time, and the first import
+    /// after access is granted in Settings gets the whole history.
+    public static func importedKinds(_ readings: [HealthReading]) -> Set<HealthReading.Kind> {
+        Set(readings.map(\.kind))
+    }
 
     /// Measurements keyed on the HealthKit sample id, so importing again adds
     /// nothing. Body fat becomes a percentage. Implausible readings are skipped.

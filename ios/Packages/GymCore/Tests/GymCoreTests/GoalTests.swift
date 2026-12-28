@@ -82,10 +82,10 @@ struct MetricTests {
             Goal(metric: "exercise_1rm", exerciseId: bench, targetValue: 100),
             Goal(metric: "body_fat_pct", targetValue: 10, status: .dropped),
         ]
-        #expect(GoalMath.clash(metric: "weight_kg", exerciseId: nil, in: goals) != nil)
-        #expect(GoalMath.clash(metric: "exercise_1rm", exerciseId: bench, in: goals) != nil)
-        #expect(GoalMath.clash(metric: "exercise_1rm", exerciseId: UUID(), in: goals) == nil)
-        #expect(GoalMath.clash(metric: "body_fat_pct", exerciseId: nil, in: goals) == nil)
+        #expect(GoalMath.clash(metric: "weight_kg", exerciseId: nil, in: goals, exercises: []) != nil)
+        #expect(GoalMath.clash(metric: "exercise_1rm", exerciseId: bench, in: goals, exercises: []) != nil)
+        #expect(GoalMath.clash(metric: "exercise_1rm", exerciseId: UUID(), in: goals, exercises: []) == nil)
+        #expect(GoalMath.clash(metric: "body_fat_pct", exerciseId: nil, in: goals, exercises: []) == nil)
     }
 }
 

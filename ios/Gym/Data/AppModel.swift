@@ -133,10 +133,11 @@ final class AppModel {
         importingHealth = true
         defer { importingHealth = false }
         do {
+            let started = Date()
             let readings = try await health.readings(for: user.id, full: full)
             let rows = HealthImport.rows(readings, userId: user.id)
             let added = try await store.importMeasurements(rows)
-            health.markImported(for: user.id)
+            health.markImported(readings, for: user.id, at: started)
             if readings.isEmpty {
                 healthStatus = "No weight or body fat found in Apple Health. If you said no to access, turn it on in Settings > Health > Data Access & Devices > Gym."
             } else {
@@ -174,6 +175,8 @@ final class AppModel {
             try await work()
             await reload(kind)
             if kind == .categories || kind == .exercises { await reload(.workouts) }
+            // Resetting an edited copy moves its goals to the built-in.
+            if kind == .exercises { await reloadGoals() }
             return true
         } catch {
             show(error)
