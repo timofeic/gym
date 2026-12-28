@@ -135,3 +135,28 @@ struct PagingTests {
         #expect(got == rows)
     }
 }
+
+@Suite("Goal badges and per-person Health state")
+struct BadgeAndHealthKeyTests {
+    @Test func aStoredAchievedIsToldApartFromTargetReached() {
+        let reached = GoalProgress(start: 84, current: 79.8, target: 80, percent: 100, reached: true, trendPerWeek: nil,
+                                   pace: .reached, projectedDate: nil, neededPerWeek: nil, points: [])
+        let notYet = GoalProgress(start: 84, current: 82, target: 80, percent: 50, reached: false, trendPerWeek: nil,
+                                  pace: .notEnoughData, projectedDate: nil, neededPerWeek: nil, points: [])
+        #expect(GoalBadge(Goal(metric: Metric.weight, targetValue: 80), reached) == .targetReached)
+        #expect(GoalBadge(Goal(metric: Metric.weight, targetValue: 80, status: .achieved), reached) == .achieved)
+        #expect(GoalBadge(Goal(metric: Metric.weight, targetValue: 80), notYet) == .active)
+        #expect(GoalBadge(Goal(metric: Metric.weight, targetValue: 80, status: .dropped), reached) == .dropped)
+        #expect(GoalBadge.targetReached.title == "Target reached")
+        #expect(GoalBadge.achieved.title == "Achieved")
+    }
+
+    @Test func healthStateIsKeptPerSignedInPerson() {
+        let a = UUID(), b = UUID()
+        for name in ["connected", "lastImport.bodyMass", "lastImport.bodyFatFraction"] {
+            #expect(HealthImport.defaultsKey(name, userId: a) != HealthImport.defaultsKey(name, userId: b))
+            #expect(HealthImport.defaultsKey(name, userId: a).hasSuffix(a.uuidString))
+        }
+        #expect(HealthImport.lastImportKey(.bodyMass, userId: a) == HealthImport.defaultsKey("lastImport.bodyMass", userId: a))
+    }
+}

@@ -39,6 +39,8 @@ export type MeasurementRow = {
   source: 'manual' | 'apple_health'
   source_sample_id: string | null
   note: string | null
+  /** Set when an Apple Health reading is deleted: the row stays so a later import skips it. */
+  deleted_at?: string | null
 }
 
 export interface GymRepo {
@@ -71,6 +73,12 @@ export interface GymRepo {
   /** Newest first. */
   measurements(opts: { kind?: string; since?: Date; limit?: number }): Promise<MeasurementRow[]>
   insertMeasurement(row: { kind: string; value: number; measured_at?: string; note?: string | null }): Promise<MeasurementRow>
+  getMeasurement(id: string): Promise<MeasurementRow | null>
+  updateMeasurement(id: string, patch: { value?: number; measured_at?: string; note?: string | null }): Promise<MeasurementRow | null>
+  /** Removes a reading logged by hand. */
+  deleteMeasurement(id: string): Promise<boolean>
+  /** Hides an imported reading, keeping its row so importing again doesn't bring it back. */
+  hideMeasurement(id: string): Promise<boolean>
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -195,13 +203,32 @@ export async function supabaseRepo(opts: {
       return rows.length > 0
     },
     async measurements({ kind, since, limit }) {
-      let q = db.from('body_measurements').select('*')
+      let q = db.from('body_measurements').select('*').is('deleted_at', null)
       if (kind) q = q.eq('kind', kind)
       if (since) q = q.gte('measured_at', since.toISOString())
       return must(await q.order('measured_at', { ascending: false }).limit(limit ?? 1000))
     },
     async insertMeasurement(row) {
       return must(await db.from('body_measurements').insert({ ...row, user_id: userId, source: 'manual' }).select('*').single())
+    },
+    async getMeasurement(id) {
+      if (!isUuid(id)) return null
+      return must(await db.from('body_measurements').select('*').eq('id', id).is('deleted_at', null).maybeSingle()) as MeasurementRow | null
+    },
+    async updateMeasurement(id, patch) {
+      if (!isUuid(id)) return null
+      const rows = must(await db.from('body_measurements').update(patch).eq('id', id).is('deleted_at', null).select('*')) as MeasurementRow[]
+      return rows[0] ?? null
+    },
+    async deleteMeasurement(id) {
+      if (!isUuid(id)) return false
+      const rows = must(await db.from('body_measurements').delete().eq('id', id).select('id')) as { id: string }[]
+      return rows.length > 0
+    },
+    async hideMeasurement(id) {
+      if (!isUuid(id)) return false
+      const rows = must(await db.from('body_measurements').update({ deleted_at: new Date().toISOString() }).eq('id', id).is('deleted_at', null).select('id')) as { id: string }[]
+      return rows.length > 0
     },
   }
 }

@@ -291,10 +291,10 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       const tools = body.result.tools as { name: string; title?: string; annotations: Record<string, unknown> }[]
       const byName = Object.fromEntries(tools.map(t => [t.name, t]))
       expect(Object.keys(byName).sort()).toEqual([
-        'add_category', 'add_exercise', 'change_workout_date', 'delete_goal', 'delete_workout', 'exercise_history',
+        'add_category', 'add_exercise', 'change_workout_date', 'delete_goal', 'delete_measurement', 'delete_workout', 'exercise_history',
         'goal_progress', 'list_categories', 'list_exercises', 'list_goals', 'log_measurement', 'log_workout', 'measurements',
         'merge_workouts', 'recent_workouts', 'remove_workout_entry', 'set_goal', 'suggest_next_weight',
-        'update_exercise', 'update_goal', 'update_workout_entry', 'weekly_sets_per_muscle', 'workouts_on_date',
+        'update_exercise', 'update_goal', 'update_measurement', 'update_workout_entry', 'weekly_sets_per_muscle', 'workouts_on_date',
       ])
       for (const t of tools) {
         expect(t.title, t.name).toBeTruthy()
@@ -309,7 +309,7 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       for (const n of ['log_workout', 'add_exercise', 'add_category', 'set_goal', 'log_measurement']) {
         expect(byName[n].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false })
       }
-      for (const n of ['update_exercise', 'update_workout_entry', 'remove_workout_entry', 'change_workout_date', 'delete_workout', 'merge_workouts', 'update_goal', 'delete_goal']) {
+      for (const n of ['update_exercise', 'update_workout_entry', 'remove_workout_entry', 'change_workout_date', 'delete_workout', 'merge_workouts', 'update_goal', 'delete_goal', 'update_measurement', 'delete_measurement']) {
         expect(byName[n].annotations, n).toMatchObject({ readOnlyHint: false, destructiveHint: true })
       }
     })
@@ -728,6 +728,52 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       const goals = (await call(token, 'list_goals', {})).data.goals as { id: string; metric: string }[]
       const p = await call(token, 'goal_progress', { goal_id: goals.find(g => g.metric === 'weight_kg')!.id })
       expect(p.data.goals[0].current).toBe(83.9)
+    })
+
+    it('corrects and deletes measurements; a deleted Apple Health reading stays gone after another import', async () => {
+      const db = admin()
+      const typo = await call(token, 'log_measurement', { kind: 'waist', value: 9 }) // refused: not believable
+      expect(typo.isError).toBe(true)
+      const waist = (await call(token, 'log_measurement', { kind: 'waist', value: 91 })).data
+      const fixed = await call(token, 'update_measurement', { measurement_id: waist.id, value: 89 })
+      expect(fixed.isError).toBe(false)
+      expect(fixed.data).toMatchObject({ id: waist.id, value: 89 })
+      expect((await call(token, 'delete_measurement', { measurement_id: waist.id })).isError).toBe(false)
+      expect((await call(token, 'measurements', { kind: 'waist' })).data.measurements).toEqual([])
+      expect((await db.from('body_measurements').select('id').eq('id', waist.id)).data).toEqual([]) // gone for real
+
+      const hk = { user_id: hana.id, kind: 'body_fat_pct', value: 30, measured_at: new Date().toISOString(), source: 'apple_health', source_sample_id: 'HK-BAD-SCALE' }
+      const id = (await db.from('body_measurements').insert(hk).select('id').single()).data!.id as string
+      const del = await call(token, 'delete_measurement', { measurement_id: id })
+      expect(del.text).toMatch(/Apple Health/)
+      // The app imports the same sample again: still hidden.
+      expect((await db.from('body_measurements').upsert(hk, { onConflict: 'user_id,source,source_sample_id', ignoreDuplicates: true })).error).toBeNull()
+      const bf = (await call(token, 'measurements', { kind: 'body fat' })).data.measurements as { id: string }[]
+      expect(bf.map(m => m.id)).not.toContain(id)
+      expect((await call(token, 'update_measurement', { measurement_id: id, value: 20 })).isError).toBe(true)
+    })
+
+    it('resetting an edited exercise moves its goal to the built-in; deleting a custom exercise with a goal is refused', async () => {
+      const { accessToken } = await signSupabaseToken({ id: hana.id, email: '', name: null }, env!.JWT_SECRET)
+      const asHana = createClient(env!.API_URL, env!.ANON_KEY, { global: { headers: { Authorization: `Bearer ${accessToken}` } }, auth: { persistSession: false } })
+      const squat = (await asHana.from('exercises').select('id').eq('name', 'Back Squat').eq('is_default', true).single()).data!
+      const copy = (await asHana.from('exercises').insert({ name: 'Back Squat', user_id: hana.id, parent_exercise_id: squat.id, is_default: false, categories: [] }).select('id').single()).data!
+      const g = await call(token, 'set_goal', { exercise: 'back squat', target: 150 })
+      expect(g.data.goal.exerciseId).toBe(copy.id)
+      expect((await call(token, 'set_goal', { metric: 'exercise_1rm', exercise: 'back squat', target: 160 })).isError).toBe(true)
+      expect((await asHana.from('exercises').delete().eq('id', copy.id)).error).toBeNull() // reset to default
+      const moved = (await asHana.from('goals').select('exercise_id, status').eq('id', g.data.goal.id).single()).data!
+      expect(moved).toEqual({ exercise_id: squat.id, status: 'active' })
+
+      const own = (await asHana.from('exercises').insert({ name: 'Zercher hold', user_id: hana.id, is_default: false, categories: [] }).select('id').single()).data!
+      const og = await call(token, 'set_goal', { exercise: 'zercher hold', target: 100 })
+      expect(og.isError).toBe(false)
+      const refused = await asHana.from('exercises').delete().eq('id', own.id)
+      expect(refused.error?.message).toMatch(/has a 1RM goal/)
+      expect((await asHana.from('goals').select('id').eq('id', og.data.goal.id)).data).toHaveLength(1)
+      await call(token, 'delete_goal', { goal_id: og.data.goal.id })
+      await call(token, 'delete_goal', { goal_id: g.data.goal.id })
+      expect((await asHana.from('exercises').delete().eq('id', own.id)).error).toBeNull()
     })
 
     it("another person sees none of these goals or measurements, and can't change them", async () => {

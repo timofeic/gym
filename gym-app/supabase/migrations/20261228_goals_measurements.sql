@@ -4,6 +4,10 @@
 -- waist_cm, or any other name), logged by hand through Claude or imported
 -- from Apple Health. source_sample_id is the source's own id (the HealthKit
 -- sample UUID), so importing the same sample again changes nothing.
+-- Deleting a reading logged by hand removes the row. Deleting an Apple Health
+-- reading sets deleted_at instead: the row stays as a tombstone, so the next
+-- import (which skips sample ids already saved) doesn't bring it back. Every
+-- read filters on deleted_at is null.
 --
 -- goals: a target for a body measurement kind, an exercise's estimated 1RM,
 -- or workouts per week. Progress is worked out when it's read, not stored.
@@ -20,6 +24,7 @@ create table if not exists public.body_measurements (
   source text not null default 'manual' check (source in ('manual', 'apple_health')),
   source_sample_id text,
   note text,
+  deleted_at timestamptz,
   created_at timestamptz not null default now()
 );
 create index if not exists idx_body_measurements_user_kind_time

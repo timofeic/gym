@@ -517,6 +517,43 @@ export class GymTools {
     return ok(`${lines.join('\n')}\n${this.dateLine(tz)}`, { measurements: rows.map(m => this.measurementData(m, tz)) })
   }
 
+  async deleteMeasurement(measurementId: string, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    const m = await this.repo.getMeasurement(String(measurementId ?? ''))
+    if (!m || m.user_id !== this.repo.userId) return problem("Couldn't find that measurement. Use measurements to get its id.")
+    const what = `${logic.metricLabel(m.kind)} ${logic.fmtValue(Number(m.value), m.kind)} from ${logic.friendlyDate(new Date(m.measured_at), tz, this.now()).toLowerCase()}`
+    if (m.source === 'apple_health') {
+      if (!(await this.repo.hideMeasurement(m.id))) return problem("Couldn't find that measurement. Use measurements to get its id.")
+      return ok(`Deleted ${what}. It came from Apple Health: Gym won't import it again, but it's still in the Health app.`, { measurementId: m.id, deleted: true })
+    }
+    if (!(await this.repo.deleteMeasurement(m.id))) return problem("Couldn't find that measurement. Use measurements to get its id.")
+    return ok(`Deleted ${what}.`, { measurementId: m.id, deleted: true })
+  }
+
+  async updateMeasurement(input: { measurementId: string; value?: number; date?: string; note?: string }, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    const m = await this.repo.getMeasurement(String(input.measurementId ?? ''))
+    if (!m || m.user_id !== this.repo.userId) return problem("Couldn't find that measurement. Use measurements to get its id.")
+    const patch: { value?: number; measured_at?: string; note?: string | null } = {}
+    if (input.value !== undefined) {
+      const issues = logic.measurementIssues(m.kind, Number(input.value))
+      if (issues.length) return problem(`Not changed. ${issues.join('; ')}.`)
+      patch.value = Number(input.value)
+    }
+    if (input.date !== undefined) {
+      const day = this.dayInput(input.date, tz)
+      if (!day) return problem(`Not changed. Give the date as year-month-day, like 2026-11-09, or a day name. ${this.dateLine(tz)}`)
+      if (logic.isoDate(day.d) > logic.isoDate(logic.localDate(this.now(), tz))) return problem("Not changed. That date hasn't happened yet.")
+      patch.measured_at = (day.when ?? this.now()).toISOString()
+    }
+    if (input.note !== undefined) patch.note = input.note.trim() || null
+    if (!Object.keys(patch).length) return problem('Nothing to change. Give a new value, date or note.')
+    const row = await this.repo.updateMeasurement(m.id, patch)
+    if (!row) return problem("Couldn't find that measurement. Use measurements to get its id.")
+    const when = logic.friendlyDate(new Date(row.measured_at), tz, this.now())
+    return ok(`Changed. ${logic.metricLabel(row.kind)} ${logic.fmtValue(Number(row.value), row.kind)} for ${when.charAt(0).toLowerCase()}${when.slice(1)}.\n  id: measurement ${row.id}`, this.measurementData(row, tz))
+  }
+
   private metricOf(text: string): string {
     const k = logic.normalizeKind(text)
     return METRIC_ALIASES[k] ?? k
@@ -572,9 +609,8 @@ export class GymTools {
   private goalLine(g: GoalRow, exerciseName: string | null) {
     const label = logic.metricLabel(g.metric, exerciseName)
     const target = `${logic.fmtValue(Number(g.target_value), g.metric)}${g.target_date ? ` by ${g.target_date}` : ''}`
-    const from = g.start_value === null ? '' : `, from ${logic.fmtValue(Number(g.start_value), g.metric)}`
-    const status = g.status === 'active' ? '' : ` (${g.status})`
-    return `${label}: ${target}${from}${status}. id ${g.id}`
+    const start = g.start_value === null ? 'no start yet (the first reading after it was set)' : `start ${logic.fmtValue(Number(g.start_value), g.metric)}`
+    return `${label}: ${target}, ${start}, ${g.status}. id ${g.id}`
   }
 
   private async exerciseNames(goals: GoalRow[]) {
@@ -583,6 +619,15 @@ export class GymTools {
       if (g.exercise_id && !names.has(g.exercise_id)) names.set(g.exercise_id, (await this.exerciseFamily(g.exercise_id)).name)
     }
     return (g: GoalRow) => (g.exercise_id ? names.get(g.exercise_id) ?? null : null)
+  }
+
+  /** Saves a startless goal's start the first time a reading exists for it, so later imports can't move it. */
+  private async freezeStart(g: GoalRow, points: logic.Point[]) {
+    if (g.start_value !== null) return
+    const start = logic.frozenStart(null, new Date(g.started_at), points)
+    if (start === null) return
+    const saved = await this.repo.updateGoal(g.id, { start_value: start })
+    g.start_value = saved?.start_value ?? start
   }
 
   /** Another active goal on the same metric. For 1RM goals the whole exercise family counts: a built-in and the person's edited copy are one lift. */
@@ -732,7 +777,7 @@ export class GymTools {
       const t = p.trendPerWeek
       text += t === 0 ? ', flat over the last 4 weeks' : `, ${t > 0 ? 'up' : 'down'} ${Math.abs(t)}${unit === '%' ? ' points' : unit ? ` ${unit}` : ''} a week over the last 4 weeks`
     }
-    const per = (v: number) => `${Math.abs(v)}${unit === '%' ? ' points' : unit ? ` ${unit}` : ''} a week`
+    const per = (v: number) => logic.neededText(v, metric)
     switch (p.pace) {
       case 'reached':
         text += status === 'achieved' ? '. Achieved.' : '. Target reached: mark it achieved with update_goal if the person agrees.'
@@ -741,13 +786,13 @@ export class GymTools {
         text += targetDate ? `. On pace for ${targetDate} (projected ${p.projectedDate}).` : `. Projected to get there by ${p.projectedDate}.`
         break
       case 'behind':
-        text += `. Behind: projected ${p.projectedDate}${p.neededPerWeek !== null ? `; needs ${per(p.neededPerWeek)} to make ${targetDate}` : `, after the ${targetDate} target date`}.`
+        text += `. Behind: projected ${p.projectedDate}${p.neededPerWeek !== null ? `; ${per(p.neededPerWeek)} to make ${targetDate}` : `, after the ${targetDate} target date`}.`
         break
       case 'not_moving':
-        text += `. Not heading towards the target over the last 4 weeks${p.neededPerWeek !== null ? `; needs ${per(p.neededPerWeek)} to make ${targetDate}` : ''}.`
+        text += `. Not heading towards the target over the last 4 weeks${p.neededPerWeek !== null ? `; ${per(p.neededPerWeek)} to make ${targetDate}` : ''}.`
         break
       case 'not_enough_data':
-        text += `. Not enough readings in the last 4 weeks for a trend${p.neededPerWeek !== null ? `; needs ${per(p.neededPerWeek)} to make ${targetDate}` : ''}.`
+        text += `. Not enough readings in the last 4 weeks for a trend${p.neededPerWeek !== null ? `; ${per(p.neededPerWeek)} to make ${targetDate}` : ''}.`
         break
     }
     return text
@@ -771,6 +816,7 @@ export class GymTools {
     for (const g of goals) {
       const { points, exerciseName } = await this.series(g.metric, g.exercise_id, tz)
       const startedAt = new Date(g.started_at)
+      await this.freezeStart(g, points)
       const p = logic.goalProgress({
         startValue: g.start_value === null ? null : Number(g.start_value), targetValue: Number(g.target_value),
         targetDate: g.target_date, startedAt, points, now, tz,

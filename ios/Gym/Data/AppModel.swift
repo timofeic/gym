@@ -58,6 +58,7 @@ final class AppModel {
             (recent, history) = (Library.relabel(r, using: e), Library.relabel(h, using: e))
             (goals, measurements) = (g, m)
         }
+        await freezeStarts()
         loaded = true
         if healthConnected { await importFromHealth() }
     }
@@ -70,6 +71,28 @@ final class AppModel {
             async let ms = store.measurements()
             (goals, measurements) = try await (gs, ms)
         }
+        await freezeStarts()
+    }
+
+    /// A goal set with nothing on record gets its start saved from the first
+    /// reading on or after it was set, once there is one, so a reading
+    /// imported later with an earlier date can't move it (GoalMath.frozenStart).
+    private func freezeStarts() async {
+        for (i, goal) in goals.enumerated() where goal.startValue == nil {
+            let points = GoalMath.series(for: goal, measurements: measurements, workouts: history, exercises: exercises,
+                                         now: Date(), calendar: calendar)
+            guard let start = GoalMath.frozenStart(nil, startedAt: goal.startedAt, points: points) else { continue }
+            do {
+                try await store.saveStart(goal, start)
+                if goals.indices.contains(i), goals[i].id == goal.id { goals[i].startValue = start }
+            } catch {
+                // Progress still shows the same start; it's saved next time.
+            }
+        }
+    }
+
+    func deleteMeasurement(_ m: BodyMeasurement) async {
+        await changeGoals { try await store.deleteMeasurement(m) }
     }
 
     /// Runs a change to goals, then reloads them. Returns false and sets `error` when it fails.

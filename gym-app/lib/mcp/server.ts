@@ -14,7 +14,7 @@ Before logging, read the entry back in one short sentence. Exercise names can be
 To fix a mistake, get ids from workouts_on_date or recent_workouts, then use update_workout_entry, remove_workout_entry, change_workout_date, merge_workouts or delete_workout. Say what will change and get a yes before removing, deleting or merging.
 Dates are in the person's timezone; tools accept YYYY-MM-DD or day names like "monday" (the most recent one before today).
 Goals: set_goal for a body measurement (weight_kg, body_fat_pct, waist_cm or any other kind), an exercise's estimated 1RM (from logged sets, so no max test is needed), or workouts per week. Turn "by June" into a date yourself. Read the goal back and get a yes before saving. "How am I tracking?" is goal_progress.
-Body measurements: log_measurement for readings the person tells you ("I weighed 84.2 this morning"). Readings from Apple Health (smart scales) arrive through the iPhone app; don't log those again.`
+Body measurements: log_measurement for readings the person tells you ("I weighed 84.2 this morning"). Readings from Apple Health (smart scales) arrive through the iPhone app; don't log those again. To fix a wrong reading, get its id from measurements, then update_measurement or delete_measurement (get a yes before deleting).`
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 const ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
@@ -220,6 +220,29 @@ export function createGymServer(tools: GymTools): McpServer {
     },
     annotations: { title: 'Body measurements', ...READ },
   }, async ({ kind, days, limit, timezone }) => reply(await tools.measurements({ kind, days, limit }, timezone)))
+
+  const measurementId = z.string().min(1).describe('Measurement id from measurements')
+
+  server.registerTool('update_measurement', {
+    title: 'Correct a body measurement',
+    description: 'Corrects one body measurement: its value (same limits as logging), date or note. Say what will change first.',
+    inputSchema: {
+      measurement_id: measurementId,
+      value: z.number().optional(),
+      date: z.string().optional().describe('YYYY-MM-DD, "yesterday" or a day name'),
+      note: z.string().max(500).optional(),
+      timezone,
+    },
+    annotations: { title: 'Correct a body measurement', ...CHANGE },
+  }, async ({ measurement_id, value, date, note, timezone }) =>
+    reply(await tools.updateMeasurement({ measurementId: measurement_id, value, date, note }, timezone)))
+
+  server.registerTool('delete_measurement', {
+    title: 'Delete a body measurement',
+    description: 'Deletes one body measurement. One imported from Apple Health stays in the Health app but Gym won\'t import it again. Read it back and get a clear yes first.',
+    inputSchema: { measurement_id: measurementId, timezone },
+    annotations: { title: 'Delete a body measurement', ...CHANGE },
+  }, async ({ measurement_id, timezone }) => reply(await tools.deleteMeasurement(measurement_id, timezone)))
 
   server.registerTool('set_goal', {
     title: 'Set a goal',

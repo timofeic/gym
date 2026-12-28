@@ -429,9 +429,28 @@ function slopePerDay(points: Point[]): number {
 }
 
 /**
+ * A goal's start: the one saved, else the first reading on or after the goal
+ * was set. A goal is only saved without a start when nothing was on record,
+ * so readings dated before it arrived later (eg an Apple Health import) and
+ * must never redefine where it started, or which way it's going. Null until
+ * such a reading exists; callers save it to start_value the first time.
+ */
+export function frozenStart(startValue: number | null, startedAt: Date, points: Point[]): number | null {
+  if (startValue !== null) return startValue
+  const after = [...points].sort((a, b) => a.date.getTime() - b.date.getTime()).find(p => p.date.getTime() >= startedAt.getTime())
+  return after ? round1(after.value) : null
+}
+
+/** "needs to drop 0.31 kg a week", "needs to rise 2.5 kg a week". */
+export function neededText(perWeek: number, metric: string): string {
+  const unit = metricUnit(metric)
+  return `needs to ${perWeek < 0 ? 'drop' : 'rise'} ${Math.abs(perWeek)}${unit === '%' ? ' points' : unit ? ` ${unit}` : ''} a week`
+}
+
+/**
  * Where a goal stands. `points` is the metric's history, oldest first. The
- * start is the one given, else the reading at the time the goal was set (or
- * the first one after). The trend is the least-squares slope over the last 4
+ * start is frozenStart(); with only readings from before the goal, it's the
+ * latest one (so 0% of the way). The trend is the least-squares slope over the last 4
  * weeks. On pace means the trend reaches the target by the end of its date.
  */
 export function goalProgress(input: {
@@ -451,8 +470,8 @@ export function goalProgress(input: {
   }
   if (!points.length) return { ...base, start: input.startValue === null ? null : round1(input.startValue) }
 
-  const before = points.filter(p => p.date.getTime() <= input.startedAt.getTime())
-  const start = input.startValue ?? (before.length ? before[before.length - 1] : points[0]).value
+  const after = points.find(p => p.date.getTime() >= input.startedAt.getTime())
+  const start = input.startValue ?? (after ?? points[points.length - 1]).value
   const current = points[points.length - 1].value
   const up = target >= start
   const reached = up ? current >= target : current <= target

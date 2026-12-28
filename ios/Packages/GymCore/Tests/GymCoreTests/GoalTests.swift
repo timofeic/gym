@@ -157,10 +157,43 @@ struct GoalProgressTests {
         #expect(p.pace == .noData)
     }
 
-    @Test func startsFromTheReadingWhenTheGoalWasSet() {
+    @Test func withNoStartGivenStartsFromTheFirstReadingOnOrAfterTheGoal() {
+        let points = [point("2026-12-01", 90), point("2026-12-10", 88), point("2026-12-20", 86)]
         let p = GoalMath.progress(startValue: nil, targetValue: 80, targetDate: nil, startedAt: day("2026-12-12"),
-                                  points: [point("2026-12-01", 90), point("2026-12-10", 88), point("2026-12-20", 86)], now: now, calendar: melbourne)
-        #expect(p.start == 88)
+                                  points: points, now: now, calendar: melbourne)
+        #expect(p.start == 86)
+        #expect(GoalMath.frozenStart(nil, startedAt: day("2026-12-12"), points: points) == 86)
+        #expect(GoalMath.frozenStart(84, startedAt: day("2026-12-12"), points: points) == 84)
+        #expect(GoalMath.frozenStart(nil, startedAt: day("2026-12-21"), points: points) == nil)
+    }
+
+    @Test func aReadingImportedLaterTimedBeforeTheGoalNeverFlipsItsDirection() {
+        let set = day("2026-12-28", 9)
+        let points = [GoalPoint(date: day("2026-12-28", 7), value: 70), GoalPoint(date: day("2026-12-28", 10), value: 84.2),
+                      GoalPoint(date: day("2026-12-28", 11), value: 83.9)]
+        let p = GoalMath.progress(startValue: nil, targetValue: 80, targetDate: "2027-04-01", startedAt: set,
+                                  points: points, now: now, calendar: melbourne)
+        #expect(p.start == 84.2)
+        #expect(p.current == 83.9)
+        #expect(!p.reached)
+        #expect(p.percent == 7)
+        #expect(p.pace != .reached)
+    }
+
+    @Test func paceSaysWhichWayItNeedsToGo() {
+        let p = GoalMath.progress(startValue: 84, targetValue: 80, targetDate: "2027-04-01", startedAt: day("2026-12-20"),
+                                  points: [point("2026-12-27", 84)], now: now, calendar: melbourne)
+        #expect(GoalMath.paceText(p, metric: "weight_kg", targetDate: "2027-04-01", status: .active).contains("needs to drop 0."))
+        #expect(GoalMath.neededText(2.5, metric: "exercise_1rm") == "needs to rise 2.5 kg a week")
+        #expect(GoalMath.neededText(-0.4, metric: "body_fat_pct") == "needs to drop 0.4 points a week")
+    }
+
+    @Test func measurementChartsShowOneReadingPerDay() {
+        let points = [GoalPoint(date: day("2026-12-27", 7), value: 84.4), GoalPoint(date: day("2026-12-27", 21), value: 84.9),
+                      GoalPoint(date: day("2026-12-28", 7), value: 84.1)]
+        let daily = GoalMath.daily(points, calendar: melbourne)
+        #expect(daily.map(\.value) == [84.9, 84.1]) // the day's last reading, so the chart ends on the current value
+        #expect(daily.map(\.date) == [day("2026-12-27", 0), day("2026-12-28", 0)])
     }
 
     @Test func reachingAnIncreaseTarget() {

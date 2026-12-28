@@ -152,14 +152,47 @@ describe('goal progress', () => {
     expect(p.pace).toBe('no_data')
   })
 
-  it('starts from the reading at the time the goal was set when no start was given', () => {
+  it('with no start given, starts from the first reading on or after the goal was set', () => {
+    // A goal is only saved without a start when nothing was on record, so
+    // readings dated earlier arrived later (eg an Apple Health import) and
+    // must not redefine where it started.
     const points = [
       { date: day('2026-12-01'), value: 90 },
       { date: day('2026-12-10'), value: 88 },
       { date: day('2026-12-20'), value: 86 },
     ]
     const p = logic.goalProgress({ startValue: null, targetValue: 80, targetDate: null, startedAt: day('2026-12-12'), points, now, tz: TZ })
-    expect(p.start).toBe(88)
+    expect(p.start).toBe(86)
+    expect(logic.frozenStart(null, day('2026-12-12'), points)).toBe(86)
+    expect(logic.frozenStart(84, day('2026-12-12'), points)).toBe(84)
+    expect(logic.frozenStart(null, day('2026-12-21'), points)).toBeNull()
+  })
+
+  it('a reading imported later, timed before the goal, never flips its direction', () => {
+    // Weight 80 by 2027-04-01 set with nothing on record; 84.2 logged; then
+    // Apple Health brings 70 from earlier that day and 83.9 from later.
+    const set = day('2026-12-28', 9)
+    const points = [
+      { date: day('2026-12-28', 7), value: 70 },
+      { date: day('2026-12-28', 10), value: 84.2 },
+      { date: day('2026-12-28', 11), value: 83.9 },
+    ]
+    const p = logic.goalProgress({ startValue: null, targetValue: 80, targetDate: '2027-04-01', startedAt: set, points, now, tz: TZ })
+    expect(p.start).toBe(84.2)
+    expect(p.current).toBe(83.9)
+    expect(p.reached).toBe(false)
+    expect(p.percent).toBe(7)
+    expect(p.pace).not.toBe('reached')
+  })
+
+  it('says which way the pace needs to go', () => {
+    const p = logic.goalProgress({
+      startValue: 84, targetValue: 80, targetDate: '2027-04-01', startedAt: day('2026-12-20'),
+      points: [{ date: day('2026-12-27'), value: 84 }], now, tz: TZ,
+    })
+    expect(logic.neededText(p.neededPerWeek!, 'weight_kg')).toMatch(/^needs to drop 0\.\d+ kg a week$/)
+    expect(logic.neededText(2.5, 'exercise_1rm')).toBe('needs to rise 2.5 kg a week')
+    expect(logic.neededText(-0.4, 'body_fat_pct')).toBe('needs to drop 0.4 points a week')
   })
 
   it('reaching the target: an increase goal like a bench 1RM', () => {

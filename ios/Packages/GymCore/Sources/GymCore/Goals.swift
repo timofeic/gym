@@ -232,8 +232,36 @@ public enum GoalMath {
         return den == 0 ? 0 : num / den
     }
 
-    /// Where a goal stands. The start is the one given, else the reading at the
-    /// time the goal was set (or the first one after). The trend is the
+    /// A goal's start: the one saved, else the first reading on or after the
+    /// goal was set. A goal is only saved without a start when nothing was on
+    /// record, so readings dated before it arrived later (eg an Apple Health
+    /// import) and must never redefine where it started, or which way it's
+    /// going. Nil until such a reading exists; the app saves it the first time.
+    public static func frozenStart(_ startValue: Double?, startedAt: Date, points: [GoalPoint]) -> Double? {
+        if let startValue { return startValue }
+        return points.sorted { $0.date < $1.date }.first { $0.date >= startedAt }.map { round1($0.value) }
+    }
+
+    /// "needs to drop 0.31 kg a week", "needs to rise 2.5 kg a week".
+    public static func neededText(_ perWeek: Double, metric: String) -> String {
+        let unit = Metric.unit(metric)
+        let n = abs(perWeek).formatted(.number.precision(.fractionLength(0...2)).grouping(.never).locale(Locale(identifier: "en_US_POSIX")))
+        return "needs to \(perWeek < 0 ? "drop" : "rise") \(n)\(unit == "%" ? " points" : unit.isEmpty ? "" : " \(unit)") a week"
+    }
+
+    /// One reading per local day (the day's last, so a chart ends on the
+    /// current value), dated at the start of the day.
+    public static func daily(_ points: [GoalPoint], calendar cal: Calendar) -> [GoalPoint] {
+        var last: [Date: GoalPoint] = [:]
+        for p in points {
+            let key = cal.startOfDay(for: p.date)
+            if last[key].map({ p.date >= $0.date }) ?? true { last[key] = p }
+        }
+        return last.map { GoalPoint(date: $0.key, value: $0.value.value) }.sorted { $0.date < $1.date }
+    }
+
+    /// Where a goal stands. The start is `frozenStart`; with only readings
+    /// from before the goal, it's the latest one (so 0% of the way). The trend is the
     /// least-squares slope over the last 4 weeks. On pace means the trend
     /// reaches the target by the end of its date.
     public static func progress(startValue: Double?, targetValue target: Double, targetDate: String?, startedAt: Date,
@@ -243,7 +271,7 @@ public enum GoalMath {
             return GoalProgress(start: startValue.map(round1), current: nil, target: target, percent: nil, reached: false,
                                 trendPerWeek: nil, pace: .noData, projectedDate: nil, neededPerWeek: nil, points: [])
         }
-        let start = startValue ?? (points.last { $0.date <= startedAt } ?? points[0]).value
+        let start = startValue ?? (points.first { $0.date >= startedAt } ?? last).value
         let current = last.value
         let up = target >= start
         let reached = up ? current >= target : current <= target
@@ -310,7 +338,8 @@ public enum GoalMath {
                  now: now, calendar: cal)
     }
 
-    /// A goal whose target is reached shows as achieved, even before it's marked.
+    /// A goal whose target is reached shows as achieved, even before it's marked
+    /// (for colours). The badge text tells the two apart: see `GoalBadge`.
     public static func shownStatus(_ goal: Goal, _ progress: GoalProgress) -> GoalStatus {
         goal.status == .active && progress.reached ? .achieved : goal.status
     }
@@ -341,24 +370,20 @@ public enum GoalMath {
 
     /// One line on pace, for the Goals screen.
     public static func paceText(_ p: GoalProgress, metric: String, targetDate: String?, status: GoalStatus) -> String {
-        let unit = Metric.unit(metric)
-        func perWeek(_ v: Double) -> String {
-            let n = abs(v).formatted(.number.precision(.fractionLength(0...2)))
-            return "\(n)\(unit == "%" ? " points" : unit.isEmpty ? "" : " \(unit)") a week"
-        }
+        func perWeek(_ v: Double) -> String { neededText(v, metric: metric) }
         switch p.pace {
         case .reached: return status == .achieved ? "Achieved" : "Target reached"
         case .onPace:
             if let targetDate, let projected = p.projectedDate { return "On pace for \(targetDate) · projected \(projected)" }
             return "Projected \(p.projectedDate ?? "")"
         case .behind:
-            let needed = p.neededPerWeek.map { " · needs \(perWeek($0))" } ?? ""
+            let needed = p.neededPerWeek.map { " · \(perWeek($0))" } ?? ""
             return "Behind · projected \(p.projectedDate ?? "")\(needed)"
         case .notMoving:
-            let needed = p.neededPerWeek.map { " · needs \(perWeek($0))" } ?? ""
+            let needed = p.neededPerWeek.map { " · \(perWeek($0))" } ?? ""
             return "Not heading towards the target\(needed)"
         case .notEnoughData:
-            let needed = p.neededPerWeek.map { " · needs \(perWeek($0))" } ?? ""
+            let needed = p.neededPerWeek.map { " · \(perWeek($0))" } ?? ""
             return "Not enough readings for a trend yet\(needed)"
         case .noData:
             return metric == Metric.oneRepMax ? "Log this exercise to see progress"
@@ -373,6 +398,29 @@ public enum GoalMath {
         let unit = Metric.unit(metric)
         let n = abs(t).formatted(.number.precision(.fractionLength(0...2)))
         return "\(t > 0 ? "Up" : "Down") \(n)\(unit == "%" ? " points" : unit.isEmpty ? "" : " \(unit)") a week over 4 weeks"
+    }
+}
+
+/// What a goal's badge says. A goal marked achieved is "Achieved"; an active
+/// goal whose target is reached but not yet marked is "Target reached".
+public enum GoalBadge: String, Sendable {
+    case active, targetReached = "reached", achieved, dropped
+
+    public init(_ goal: Goal, _ progress: GoalProgress) {
+        switch goal.status {
+        case .achieved: self = .achieved
+        case .dropped: self = .dropped
+        case .active: self = progress.reached ? .targetReached : .active
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .active: "Active"
+        case .targetReached: "Target reached"
+        case .achieved: "Achieved"
+        case .dropped: "Dropped"
+        }
     }
 }
 
@@ -410,6 +458,15 @@ public enum HealthImport {
     public static let source = "apple_health"
     /// How far before the last import an incremental import looks, to catch late syncs.
     public static let lookback: TimeInterval = 30 * 86_400
+
+    /// The UserDefaults key for one piece of import state (connected, each
+    /// kind's last import), per signed-in person: signing in as someone else
+    /// on the same phone starts from nothing and needs its own Connect.
+    public static func defaultsKey(_ name: String, userId: UUID) -> String { "health.\(name).\(userId.uuidString)" }
+
+    public static func lastImportKey(_ kind: HealthReading.Kind, userId: UUID) -> String {
+        defaultsKey("lastImport.\(kind.rawValue)", userId: userId)
+    }
 
     /// Where a read from HealthKit starts: everything when `full` or when this
     /// kind has never returned samples, otherwise a month before the last import.

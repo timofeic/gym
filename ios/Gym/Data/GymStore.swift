@@ -212,6 +212,7 @@ struct GymStore: Sendable {
         let db = db
         let newestFirst: [BodyMeasurement] = try await Paging.collect(pageSize: 1000, maxRows: 10_000) { from, to in
             try await db.from("body_measurements").select("id, kind, value, measured_at, source, source_sample_id, note")
+                .is("deleted_at", value: nil)
                 .order("measured_at", ascending: false).order("id").range(from: from, to: to).execute().value
         }
         return newestFirst.reversed()
@@ -251,6 +252,25 @@ struct GymStore: Sendable {
 
     func deleteGoal(_ goal: Goal) async throws {
         try await db.from("goals").delete().eq("id", value: goal.id).execute()
+    }
+
+    /// Deletes a reading. One from Apple Health is hidden instead (deleted_at
+    /// set, row kept), so the next import, which skips sample ids already
+    /// saved, doesn't bring it back.
+    func deleteMeasurement(_ m: BodyMeasurement) async throws {
+        if m.source == HealthImport.source {
+            struct Hide: Encodable { let deleted_at: Date }
+            try await db.from("body_measurements").update(Hide(deleted_at: Date())).eq("id", value: m.id).execute()
+        } else {
+            try await db.from("body_measurements").delete().eq("id", value: m.id).execute()
+        }
+    }
+
+    /// Saves a goal's start the first time a reading exists for it.
+    func saveStart(_ goal: Goal, _ start: Double) async throws {
+        struct Start: Encodable { let start_value: Double; let updated_at: Date }
+        try await db.from("goals").update(Start(start_value: start, updated_at: Date())).eq("id", value: goal.id)
+            .is("start_value", value: nil).execute()
     }
 
     /// Saves Apple Health readings. A sample already imported is skipped, so

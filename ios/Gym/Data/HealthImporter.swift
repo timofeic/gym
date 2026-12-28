@@ -16,7 +16,8 @@ final class HealthImporter {
     ]
 
     private let defaults = UserDefaults.standard
-    private func key(_ name: String, _ userId: UUID) -> String { "health.\(name).\(userId.uuidString)" }
+    /// Every piece of state is per signed-in person (see HealthImport.defaultsKey).
+    private func key(_ name: String, _ userId: UUID) -> String { HealthImport.defaultsKey(name, userId: userId) }
 
     /// The person has been asked (and may have said yes) on this phone.
     func isConnected(for userId: UUID) -> Bool { defaults.bool(forKey: key("connected", userId)) }
@@ -34,7 +35,7 @@ final class HealthImporter {
         for kind in HealthReading.Kind.allCases { defaults.removeObject(forKey: lastImportKey(kind, userId)) }
     }
 
-    private func lastImportKey(_ kind: HealthReading.Kind, _ userId: UUID) -> String { key("lastImport.\(kind.rawValue)", userId) }
+    private func lastImportKey(_ kind: HealthReading.Kind, _ userId: UUID) -> String { HealthImport.lastImportKey(kind, userId: userId) }
 
     /// For each kind: samples since its last import (minus a month, to catch
     /// late syncs), or everything when `full` or when that kind has never

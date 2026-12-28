@@ -6,6 +6,7 @@ import SwiftUI
 /// Claude; this screen is for seeing how they're going, plus Apple Health.
 struct GoalsView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
     @State private var editing: GoalEditor.Mode?
 
     private var sortedGoals: [Goal] {
@@ -18,7 +19,7 @@ struct GoalsView: View {
 
     var body: some View {
         List {
-            Section("Goals") {
+            Section {
                 if model.goals.isEmpty {
                     Text("No goals yet. Tap + or ask Claude, eg \u{201C}set a goal to bench 100 kg by June\u{201D}.")
                         .foregroundStyle(.secondary)
@@ -66,6 +67,17 @@ struct GoalsView: View {
             await model.reloadGoals()
             await model.reload(.workouts)
             await model.importFromHealth()
+        }
+        // Goals and readings change through Claude too: reload when the tab
+        // shows and when the app comes back to the front.
+        .onAppear { Task { await model.reloadGoals() } }
+        .onChange(of: scenePhase) { old, new in
+            if new == .active && old != .active {
+                Task {
+                    await model.reloadGoals()
+                    await model.importFromHealth()
+                }
+            }
         }
         .sheet(item: $editing) { GoalEditor(mode: $0) }
     }
@@ -117,7 +129,7 @@ struct GoalRow: View {
             HStack {
                 Text(model.label(for: goal)).font(.headline)
                 Spacer()
-                StatusBadge(status: status)
+                StatusBadge(badge: GoalBadge(goal, progress))
             }
             if let current = progress.current {
                 Text("\(Metric.format(progress.start ?? current, goal.metric)) → \(Metric.format(current, goal.metric)) of \(Metric.format(goal.targetValue, goal.metric))")
@@ -138,19 +150,22 @@ struct GoalRow: View {
     }
 }
 
+/// "Achieved" for a goal marked achieved; "Target reached" (outlined) for an
+/// active goal that has got there but isn't marked yet.
 struct StatusBadge: View {
-    let status: GoalStatus
+    let badge: GoalBadge
     var body: some View {
-        let (text, color): (String, Color) = switch status {
-        case .active: ("Active", .blue)
-        case .achieved: ("Achieved", .green)
-        case .dropped: ("Dropped", .gray)
+        let color: Color = switch badge {
+        case .active: .blue
+        case .targetReached, .achieved: .green
+        case .dropped: .gray
         }
-        Text(text).font(.caption2.weight(.semibold))
+        Text(badge.title).font(.caption2.weight(.semibold))
             .padding(.horizontal, 8).padding(.vertical, 3)
-            .background(color.opacity(0.18), in: Capsule())
+            .background(badge == .targetReached ? Color.clear : color.opacity(0.18), in: Capsule())
+            .overlay { if badge == .targetReached { Capsule().strokeBorder(color, lineWidth: 1) } }
             .foregroundStyle(color)
-            .accessibilityIdentifier("status-\(status.rawValue)")
+            .accessibilityIdentifier("status-\(badge.rawValue)")
     }
 }
 
@@ -175,7 +190,7 @@ struct GoalDetailView: View {
         let shown = chartPoints(goal, p)
         return List {
             Section {
-                HStack { StatusBadge(status: status); Spacer() }
+                HStack { StatusBadge(badge: GoalBadge(goal, p)); Spacer() }
                 LabeledContent("Start", value: p.start.map { Metric.format($0, goal.metric) } ?? "–")
                     .accessibilityIdentifier("goalStart")
                 LabeledContent("Current", value: p.current.map { Metric.format($0, goal.metric) } ?? "–")
@@ -205,6 +220,8 @@ struct GoalDetailView: View {
                             }
                     }
                     .chartYScale(domain: yDomain(shown, target: goal.targetValue))
+                    .chartXScale(range: .plotDimension(startPadding: 12, endPadding: 24))
+                    .padding(.horizontal, 4)
                     .frame(height: 220)
                     .accessibilityIdentifier("goalChart")
                 }
@@ -225,29 +242,34 @@ struct GoalDetailView: View {
                 } else {
                     Button("Make active again") { Task { await setStatus(goal, .active) } }.accessibilityIdentifier("markActive")
                 }
-                Button("Delete goal", role: .destructive) { confirmDelete = true }.accessibilityIdentifier("deleteGoal")
+                Button("Delete goal", role: .destructive) { confirmDelete = true }
+                    .accessibilityIdentifier("deleteGoal")
+                    // On the button, so on iPad the confirm points at it.
+                    .confirmationDialog("Delete this goal?", isPresented: $confirmDelete, titleVisibility: .visible) {
+                        Button("Delete", role: .destructive) {
+                            Task {
+                                if await model.changeGoals({ try await model.store.deleteGoal(goal) }) { dismiss() }
+                            }
+                        }
+                        .accessibilityIdentifier("confirmDeleteGoal")
+                    } message: {
+                        Text("Your measurements and workouts stay. This can't be undone.")
+                    }
             }
         }
         .navigationTitle(model.label(for: goal))
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await model.reloadGoals(); await model.reload(.workouts) }
         .sheet(item: $editing) { GoalEditor(mode: $0) }
-        .confirmationDialog("Delete this goal?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) {
-                Task {
-                    if await model.changeGoals({ try await model.store.deleteGoal(goal) }) { dismiss() }
-                }
-            }
-            .accessibilityIdentifier("confirmDeleteGoal")
-        } message: {
-            Text("Your measurements and workouts stay. This can't be undone.")
-        }
     }
 
-    /// From 4 weeks before the goal was set, so the chart shows where it started.
+    /// From 4 weeks before the goal was set. Body measurements show one
+    /// reading a day, like the 1RM's best set a day.
     private func chartPoints(_ goal: Goal, _ p: GoalProgress) -> [GoalPoint] {
         let from = min(goal.startedAt, Date()).addingTimeInterval(-GoalMath.trendDays * 86_400)
-        return Array(p.points.filter { $0.date >= from }.suffix(200))
+        let points = p.points.filter { $0.date >= from }
+        let isMeasurement = goal.metric != Metric.oneRepMax && goal.metric != Metric.workoutsPerWeek
+        return Array((isMeasurement ? GoalMath.daily(points, calendar: model.calendar) : points).suffix(200))
     }
 
     private func yDomain(_ points: [GoalPoint], target: Double) -> ClosedRange<Double> {
@@ -273,16 +295,22 @@ struct GoalDetailView: View {
 struct MeasurementHistoryView: View {
     @Environment(AppModel.self) private var model
     let kind: String
+    @State private var toDelete: BodyMeasurement?
 
     var body: some View {
         let rows = model.measurements.filter { $0.kind == kind }
+        let daily = GoalMath.daily(rows.map { GoalPoint(date: $0.measuredAt, value: $0.value) }, calendar: model.calendar)
         List {
-            if rows.count > 1 {
-                Chart(rows) { m in
-                    LineMark(x: .value("Date", m.measuredAt), y: .value(Metric.label(kind), m.value))
+            if daily.count > 1 {
+                Chart(daily) { pt in
+                    LineMark(x: .value("Date", pt.date, unit: .day), y: .value(Metric.label(kind), pt.value))
+                    PointMark(x: .value("Date", pt.date, unit: .day), y: .value(Metric.label(kind), pt.value))
                 }
                 .chartYScale(domain: .automatic(includesZero: false))
+                .chartXScale(range: .plotDimension(startPadding: 12, endPadding: 24))
+                .padding(.horizontal, 4)
                 .frame(height: 200)
+                .accessibilityIdentifier("measurementChart")
             }
             ForEach(rows.reversed()) { m in
                 HStack {
@@ -293,9 +321,23 @@ struct MeasurementHistoryView: View {
                     Spacer()
                     Text(Metric.format(m.value, kind)).monospacedDigit()
                 }
+                .accessibilityIdentifier("measurementRow")
+                .swipeActions {
+                    Button("Delete", role: .destructive) { toDelete = m }.accessibilityIdentifier("deleteMeasurement")
+                }
             }
         }
         .navigationTitle(Metric.label(kind))
+        .confirmationDialog("Delete this reading?", isPresented: .init(
+            get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), titleVisibility: .visible, presenting: toDelete
+        ) { m in
+            Button("Delete", role: .destructive) { Task { await model.deleteMeasurement(m) } }
+                .accessibilityIdentifier("confirmDeleteMeasurement")
+        } message: { m in
+            Text(m.source == HealthImport.source
+                 ? "It stays in the Health app, but Gym won't import it again."
+                 : "This can't be undone.")
+        }
     }
 }
 
