@@ -749,6 +749,45 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       expect((await call(t, 'update_goal', { goal_id: set.data.goal.id, target: 78 })).text).toContain('start 90.4 cm')
     })
 
+    it('a startless goal with only older readings falls back to the same latest reading as goal_progress, ties going to the highest id', async () => {
+      const db = admin()
+      const jo = await newUser('jo')
+      const t = (await connect(jo.id)).access_token
+      const set = await call(t, 'set_goal', { metric: 'waist', target: 80 })
+      expect(set.text).toContain('no start yet')
+      const at = new Date(Date.now() - 3 * 86_400_000).toISOString()
+      const lo = '00000000-0000-4000-8000-0000000000c1', hi = '00000000-0000-4000-8000-0000000000d2'
+      const rows = [
+        { id: hi, user_id: jo.id, kind: 'waist_cm', value: 91, measured_at: at, source: 'manual' },
+        { id: lo, user_id: jo.id, kind: 'waist_cm', value: 90, measured_at: at, source: 'manual' },
+      ]
+      expect((await db.from('body_measurements').insert(rows)).error).toBeNull()
+      const list = await call(t, 'list_goals', {})
+      expect(list.data.goals[0].start).toBe(91)
+      const p = await call(t, 'goal_progress', { goal_id: set.data.goal.id })
+      expect(p.data.goals[0]).toMatchObject({ start: 91, current: 91 })
+      expect((await call(t, 'update_goal', { goal_id: set.data.goal.id, target: 78 })).text).toContain('start 91 cm')
+      await db.from('body_measurements').delete().in('id', [lo, hi])
+    })
+
+    it('a saved start outside the range a new start must be in does not block other edits; changing it is still checked', async () => {
+      const db = admin()
+      const kai = await newUser('kai')
+      const t = (await connect(kai.id)).access_token
+      // A start saved automatically: 20 workouts in the 7 days before the goal was set.
+      const ins = await db.from('goals').insert({ user_id: kai.id, metric: 'workouts_per_week', start_value: 20, target_value: 5 }).select('id').single()
+      expect(ins.error).toBeNull()
+      const id = ins.data!.id as string
+      const kept = await call(t, 'update_goal', { goal_id: id, target: 6 })
+      expect(kept.isError).toBe(false)
+      expect(kept.data.goal.start).toBe(20)
+      expect((await call(t, 'update_goal', { goal_id: id, target: 7, start: 20 })).isError).toBe(false) // sent back unchanged
+      const changed = await call(t, 'update_goal', { goal_id: id, start: 21 })
+      expect(changed.isError).toBe(true)
+      expect(changed.text).toMatch(/between 0 and 14/)
+      expect((await call(t, 'update_goal', { goal_id: id, start: 3 })).data.goal.start).toBe(3)
+    })
+
     it('Apple Health samples (imported by the app) count, and the same sample twice is one row', async () => {
       const db = admin()
       const row = { user_id: hana.id, kind: 'weight_kg', value: 83.9, measured_at: new Date().toISOString(), source: 'apple_health', source_sample_id: 'HK-SAMPLE-1' }

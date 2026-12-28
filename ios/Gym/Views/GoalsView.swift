@@ -219,7 +219,7 @@ struct GoalDetailView: View {
                 if shown.isEmpty {
                     Text("Nothing to chart yet.").foregroundStyle(.secondary)
                 } else {
-                    let unit = GoalMath.axisUnit(shown)
+                    let unit = GoalMath.axisUnit(shown, calendar: model.calendar)
                     let label = Metric.label(goal.metric)
                     Chart {
                         ForEach(shown) { pt in
@@ -326,19 +326,23 @@ struct GoalDetailView: View {
     }
 }
 
-/// X axis for the goal and history charts: dates, or hours when everything is on one day. Never seconds.
+/// X axis for the goal and history charts: hours when everything is on one day, dates and hours over a couple of days, else dates. Never seconds.
 @AxisContentBuilder
 private func xAxisMarks(_ unit: GoalMath.AxisUnit) -> some AxisContent {
     AxisMarks(values: .automatic(desiredCount: 4)) { _ in
         AxisGridLine()
         AxisTick()
-        AxisValueLabel(format: unit == .hours ? Date.FormatStyle().hour().minute() : Date.FormatStyle().day().month(.abbreviated))
+        switch unit {
+        case .hours: AxisValueLabel(format: Date.FormatStyle().hour().minute())
+        case .datesAndHours: AxisValueLabel(format: Date.FormatStyle().day().month(.abbreviated).hour().minute())
+        case .days: AxisValueLabel(format: Date.FormatStyle().day().month(.abbreviated))
+        }
     }
 }
 
 /// What VoiceOver says for one plotted reading: its date, or its date and time when readings share a day.
 private func pointLabel(_ pt: GoalPoint, _ unit: GoalMath.AxisUnit) -> String {
-    pt.date.formatted(date: .abbreviated, time: unit == .hours ? .shortened : .omitted)
+    pt.date.formatted(date: .abbreviated, time: unit == .days ? .omitted : .shortened)
 }
 
 struct MeasurementHistoryView: View {
@@ -348,10 +352,10 @@ struct MeasurementHistoryView: View {
 
     var body: some View {
         let rows = model.measurements.filter { $0.kind == kind }
-        let plotted = GoalMath.chartPoints(rows.map { GoalPoint(date: $0.measuredAt, value: $0.value, sourceId: $0.id.uuidString) }, calendar: model.calendar)
+        let plotted = GoalMath.historyPoints(rows.map { GoalPoint(date: $0.measuredAt, value: $0.value, sourceId: $0.id.uuidString) }, calendar: model.calendar)
         List {
             if plotted.count > 1 {
-                let unit = GoalMath.axisUnit(plotted)
+                let unit = GoalMath.axisUnit(plotted, calendar: model.calendar)
                 Chart(plotted) { pt in
                     LineMark(x: .value("Date", pt.date), y: .value(Metric.label(kind), pt.value))
                         .accessibilityHidden(true)
@@ -364,7 +368,7 @@ struct MeasurementHistoryView: View {
                 .chartXAxis { xAxisMarks(unit) }
                 .padding(.horizontal, 4)
                 .frame(height: 200)
-                .accessibilityLabel(GoalMath.chartDescription(plotted, metric: kind, label: Metric.label(kind)))
+                .accessibilityLabel(GoalMath.chartDescription(plotted, metric: kind, label: Metric.label(kind), readings: rows.count))
                 .accessibilityIdentifier("measurementChart")
             }
             ForEach(rows.reversed()) { m in
@@ -535,8 +539,9 @@ struct GoalEditor: View {
             g.note = trimmedNote.isEmpty ? nil : trimmedNote
             if !start.trimmingCharacters(in: .whitespaces).isEmpty {
                 guard let s = number(start) else { problem = "Start must be a number."; return }
-                if let first = Metric.startProblems(metric, s).first { problem = first; return }
-                g.startValue = s
+                if let first = Metric.startProblems(metric, s, savedStart: g.startValue).first { problem = first; return }
+                // Left as it was shown: keep the saved number exactly (the field rounds to two decimals).
+                if g.startValue.map({ abs($0 - s) >= 0.005 }) ?? true { g.startValue = s }
             }
             if await model.changeGoals({ try await model.store.updateGoal(g) }) { dismiss() }
         } else {

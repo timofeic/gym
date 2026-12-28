@@ -348,8 +348,53 @@ struct GoalProgressTests {
 
     @Test func axisLabelsAreHoursOnOneDayAndDatesOtherwise() {
         let sameDay = [GoalPoint(date: day("2026-12-27", 7), value: 84), GoalPoint(date: day("2026-12-27", 21), value: 85)]
-        #expect(GoalMath.axisUnit(sameDay) == .hours)
-        #expect(GoalMath.axisUnit(sameDay + [GoalPoint(date: day("2026-12-30", 7), value: 84)]) == .days)
+        #expect(GoalMath.axisUnit(sameDay, calendar: melbourne) == .hours)
+        #expect(GoalMath.axisUnit(sameDay + [GoalPoint(date: day("2027-01-05", 7), value: 84)], calendar: melbourne) == .days)
+    }
+
+    @Test func twoMorningsNeverBothReadEightOClock() {
+        // Yesterday 8:00 and today 8:00 are under 1.5 days apart but on different days: hours alone would repeat.
+        let two = [GoalPoint(date: day("2026-12-27", 8), value: 84), GoalPoint(date: day("2026-12-28", 8), value: 85)]
+        #expect(GoalMath.axisUnit(two, calendar: melbourne) == .datesAndHours)
+        // Just past midnight is still a different day, however short the gap.
+        let overMidnight = [GoalPoint(date: day("2026-12-27", 23), value: 84), GoalPoint(date: day("2026-12-28", 1), value: 85)]
+        #expect(GoalMath.axisUnit(overMidnight, calendar: melbourne) == .datesAndHours)
+        #expect(GoalMath.axisUnit([], calendar: melbourne) == .days)
+    }
+
+    @Test func aLongHistoryPlotsItsWholeSpanFromFirstToLatestReading() {
+        let history = longHistory(days: 320, from: "2026-02-01")
+        let shown = GoalMath.historyPoints(history, calendar: melbourne)
+        #expect(shown.count <= 200 && shown.count > 100)
+        #expect(shown.first?.date == history.first?.date && shown.first?.value == history.first?.value)
+        #expect(shown.last?.date == history.last?.date && shown.last?.value == history.last?.value)
+        #expect(shown.map(\.date) == shown.map(\.date).sorted())
+        #expect(Set(shown.map(\.id)).count == shown.count)
+        // Spread across the span, not just the newest end.
+        #expect(shown.contains { $0.date < day("2026-04-01") } && shown.contains { $0.date > day("2026-11-01") })
+        let text = GoalMath.chartDescription(shown, metric: "weight_kg", label: "Body weight", readings: history.count)
+        #expect(text == "Body weight: \(Metric.format(history.first!.value, "weight_kg")) → \(Metric.format(history.last!.value, "weight_kg")), 320 readings")
+        // Few readings all show.
+        #expect(GoalMath.historyPoints(Array(history.prefix(5)), calendar: melbourne).count == 5)
+    }
+
+    @Test func theLatestReadingAtASharedMomentIsTheHighestId() {
+        let at = day("2026-12-27", 9)
+        let lo = UUID(uuidString: "00000000-0000-4000-8000-0000000000A1")!, hi = UUID(uuidString: "00000000-0000-4000-8000-0000000000B2")!
+        let rows = [BodyMeasurement(id: hi, kind: "weight_kg", value: 91, measuredAt: at), BodyMeasurement(id: lo, kind: "weight_kg", value: 90, measuredAt: at)]
+        #expect(GoalMath.latestReading(rows)?.id == hi)
+        #expect(GoalMath.latestReading(rows.reversed())?.id == hi)
+        #expect(GoalMath.latestReading([]) == nil)
+    }
+
+    @Test func aSavedStartLeftAloneNeverBlocksASave() {
+        // A start saved automatically can sit outside the range a typed start must be in.
+        #expect(!Metric.startProblems("workouts_per_week", 20).isEmpty)
+        #expect(Metric.startProblems("workouts_per_week", 20, savedStart: 20).isEmpty)
+        #expect(Metric.startProblems("exercise_1rm", 520.004, savedStart: 520).isEmpty)
+        // Changing it is checked again.
+        #expect(!Metric.startProblems("workouts_per_week", 21, savedStart: 20).isEmpty)
+        #expect(!Metric.startProblems("workouts_per_week", 20, savedStart: nil).isEmpty)
     }
 
     @Test func noReadingsHintAtAppleHealthOnlyForWeightAndBodyFat() {

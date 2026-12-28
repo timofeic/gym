@@ -144,7 +144,9 @@ final class AppModel {
     /// The latest reading of each kind, newest kind first.
     var latestMeasurements: [BodyMeasurement] {
         var latest: [String: BodyMeasurement] = [:]
-        for m in measurements where (latest[m.kind]?.measuredAt ?? .distantPast) <= m.measuredAt { latest[m.kind] = m }
+        for (kind, rows) in Dictionary(grouping: measurements, by: \.kind) {
+            if let m = GoalMath.latestReading(rows) { latest[kind] = m }
+        }
         let order = [Metric.weight, Metric.bodyFat]
         return latest.values.sorted {
             let a = order.firstIndex(of: $0.kind) ?? order.count, b = order.firstIndex(of: $1.kind) ?? order.count

@@ -76,6 +76,8 @@ export interface GymRepo {
   measurements(opts: { kind?: string; since?: Date; limit?: number }): Promise<MeasurementRow[]>
   /** The earliest reading of this kind on or after `since`, whatever the history size. */
   firstMeasurement(kind: string, since: Date): Promise<MeasurementRow | null>
+  /** The latest reading: newest moment, and at the same moment the highest id, as progress and the app pick it. */
+  latestMeasurement(kind: string): Promise<MeasurementRow | null>
   insertMeasurement(row: { kind: string; value: number; measured_at?: string; note?: string | null }): Promise<MeasurementRow>
   getMeasurement(id: string): Promise<MeasurementRow | null>
   updateMeasurement(id: string, patch: { value?: number; measured_at?: string; note?: string | null }): Promise<MeasurementRow | null>
@@ -223,6 +225,13 @@ export async function supabaseRepo(opts: {
       const rows = must(
         await db.from('body_measurements').select('*').is('deleted_at', null).eq('kind', kind)
           .gte('measured_at', since.toISOString()).order('measured_at', { ascending: true }).order('id', { ascending: true }).limit(1),
+      ) as MeasurementRow[]
+      return rows[0] ?? null
+    },
+    async latestMeasurement(kind) {
+      const rows = must(
+        await db.from('body_measurements').select('*').is('deleted_at', null).eq('kind', kind)
+          .order('measured_at', { ascending: false }).order('id', { ascending: false }).limit(1),
       ) as MeasurementRow[]
       return rows[0] ?? null
     },

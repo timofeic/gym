@@ -39,6 +39,9 @@ function fakeRepo(exercises: Exercise[], measurements: MeasurementRow[] = [], wo
     firstMeasurement: async (kind: string, since: Date) => [...measurements]
       .filter(m => !m.deleted_at && m.kind === kind && new Date(m.measured_at) >= since)
       .sort((a, b) => (a.measured_at < b.measured_at ? -1 : 1))[0] ?? null,
+    latestMeasurement: async (kind: string) => [...measurements]
+      .filter(m => !m.deleted_at && m.kind === kind)
+      .sort((a, b) => (a.measured_at < b.measured_at ? 1 : a.measured_at > b.measured_at ? -1 : a.id < b.id ? 1 : -1))[0] ?? null,
     insertMeasurement: async (row: Partial<MeasurementRow>) => {
       const m = {
         id: `m${measurements.length + 1}`, user_id: ME, source: 'manual', source_sample_id: null, note: null, deleted_at: null,

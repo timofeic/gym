@@ -616,7 +616,7 @@ export class GymTools {
     }
     const first = await this.repo.firstMeasurement(g.metric, startedAt)
     if (first) return logic.round1(Number(first.value))
-    const latest = loaded ? loaded[loaded.length - 1]?.value : (await this.repo.measurements({ kind: g.metric, limit: 1 }))[0]?.value
+    const latest = loaded ? loaded[loaded.length - 1]?.value : (await this.repo.latestMeasurement(g.metric))?.value
     return latest === undefined ? null : logic.round1(Number(latest))
   }
 
@@ -775,9 +775,11 @@ export class GymTools {
     }
     if (input.start !== undefined) {
       const start = Number(input.start)
-      const issues = this.startIssues(g.metric, start)
+      // A start already saved and sent back as it is never blocks the edit: one saved automatically can sit outside the range a new start must be in.
+      const unchanged = g.start_value !== null && Number.isFinite(start) && Math.abs(Number(g.start_value) - start) < 0.005
+      const issues = unchanged ? [] : this.startIssues(g.metric, start)
       if (issues.length) return problem(`Not changed. ${issueText(issues)}.`)
-      patch.start_value = start
+      if (!unchanged) patch.start_value = start
     }
     if (input.status !== undefined) {
       const st = String(input.status).trim().toLowerCase() as GoalStatus
