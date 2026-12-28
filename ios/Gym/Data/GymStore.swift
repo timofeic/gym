@@ -178,4 +178,69 @@ struct GymStore: Sendable {
         }
         try await db.from("workout_exercises").insert(rows).execute()
     }
+
+    // MARK: Goals and body measurements
+
+    func goals() async throws -> [Goal] {
+        try await db.from("goals").select().order("created_at").execute().value
+    }
+
+    func measurements() async throws -> [BodyMeasurement] {
+        try await db.from("body_measurements").select("id, kind, value, measured_at, source, source_sample_id, note")
+            .order("measured_at").limit(10_000).execute().value
+    }
+
+    /// Every field a goal's editor can change. Nil dates and notes are sent as
+    /// null, so clearing them in the editor clears them in the database.
+    private struct GoalFields: Encodable {
+        let goal: Goal
+        var userId: UUID?
+        var updatedAt: Date?
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(goal.metric, forKey: .metric)
+            try c.encode(goal.exerciseId, forKey: .exercise_id)
+            try c.encode(goal.startValue, forKey: .start_value)
+            try c.encode(goal.targetValue, forKey: .target_value)
+            try c.encode(goal.targetDate, forKey: .target_date)
+            try c.encode(goal.status.rawValue, forKey: .status)
+            try c.encode(goal.note, forKey: .note)
+            try c.encode(goal.achievedAt, forKey: .achieved_at)
+            try c.encodeIfPresent(userId, forKey: .user_id)
+            try c.encodeIfPresent(updatedAt, forKey: .updated_at)
+        }
+        enum CodingKeys: String, CodingKey {
+            case metric, exercise_id, start_value, target_value, target_date, status, note, achieved_at, user_id, updated_at
+        }
+    }
+
+    func addGoal(_ goal: Goal) async throws {
+        try await db.from("goals").insert(GoalFields(goal: goal, userId: userId)).execute()
+    }
+
+    func updateGoal(_ goal: Goal) async throws {
+        try await db.from("goals").update(GoalFields(goal: goal, updatedAt: Date())).eq("id", value: goal.id).execute()
+    }
+
+    func deleteGoal(_ goal: Goal) async throws {
+        try await db.from("goals").delete().eq("id", value: goal.id).execute()
+    }
+
+    /// Saves Apple Health readings. A sample already imported is skipped, so
+    /// importing again adds nothing. Returns how many rows were new.
+    @discardableResult
+    func importMeasurements(_ rows: [NewMeasurement]) async throws -> Int {
+        var added = 0
+        var start = 0
+        while start < rows.count {
+            let chunk = Array(rows[start..<min(start + 500, rows.count)])
+            struct Id: Decodable { let id: UUID }
+            let saved: [Id] = try await db.from("body_measurements")
+                .upsert(chunk, onConflict: "user_id,source,source_sample_id", ignoreDuplicates: true)
+                .select("id").execute().value
+            added += saved.count
+            start += 500
+        }
+        return added
+    }
 }

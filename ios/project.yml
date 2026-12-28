@@ -46,6 +46,8 @@ targets:
         # Gym never turns the camera on. LiveKit's SDK can send video, so Apple
         # rejects uploads without this (ITMS-90683).
         NSCameraUsageDescription: Gym doesn't use your camera. The voice coach only uses your microphone.
+        # Read only: weight and body fat (eg from a smart scale) for goal progress.
+        NSHealthShareUsageDescription: Gym reads your weight and body fat from Apple Health to show progress towards your goals. It never writes to Health.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         GymServiceURL: $(GYM_SERVICE_URL)

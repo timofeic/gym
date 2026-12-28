@@ -9,6 +9,15 @@ LiveKit. How the parts fit: [../docs/native-architecture.md](../docs/native-arch
   swipe to repeat or delete), "Log workout".
 - **Progress**: weight and reps over time per exercise, with search and
   category filters.
+- **Goals**: each goal with start, current, target, percent of the way, a
+  trend chart, and whether it's on pace for its date (or a projected date).
+  Add with +, tap one to edit, mark achieved, drop or delete. Goals can be a
+  body measurement (weight, body fat), an exercise's estimated 1RM (from
+  logged sets, Epley, best set per day) or workouts per week; the numbers come
+  from `GymCore/Goals.swift`, the same rules as the connector's
+  `goal_progress`. Below them: the latest body measurements and **Apple
+  Health** (read only: weight and body fat, eg from a smart scale). Readings
+  are keyed on the HealthKit sample id, so importing again adds nothing.
 - **Exercises**: your library. Edit a built-in to make your own copy; swipe to
   reset it.
 - **Coach**: talk to the voice coach. It logs workouts, answers questions,
@@ -43,6 +52,16 @@ Run on a simulator and tap **Dev sign-in**.
 The local database is a Docker-free stand-in for Supabase (Homebrew
 `postgresql` + `postgrest`). `npx supabase start` works too if Docker can
 pull images.
+
+### Apple Health in the simulator
+
+The simulator has the Health app. To give it samples: open **Health**, go
+through its welcome screens (the **Weight** field on "Set up Health Details"
+saves a weight sample), or **Search > Weight** (or Body Fat Percentage) **> Add
+Data**. Then in Gym: **Goals > Connect Apple Health**, turn the switches on and
+**Allow**. **Import from Apple Health** imports again (no duplicates). To see
+the permission sheet again, delete the app from the simulator
+(`xcrun simctl uninstall booted com.timofeic.gym`).
 
 ## Tests
 
@@ -137,6 +156,17 @@ profile there; the script downloads it.
   for app features, no tracking. Keep the App Privacy answers in App Store
   Connect in line with it.
 - To change the version, edit `MARKETING_VERSION` in `project.yml`.
+
+### Apple Health (before the next TestFlight build)
+
+The app now has the HealthKit entitlement. Before archiving:
+
+1. In the [developer portal](https://developer.apple.com/account/resources),
+   **Identifiers > com.timofeic.gym**: tick **HealthKit** and save.
+2. **Profiles > Gym App Store > Edit > Save** to regenerate it with HealthKit
+   (the release script downloads it).
+3. In App Store Connect, **App Privacy**: add **Health** (linked to the user,
+   app functionality, no tracking), matching `PrivacyInfo.xcprivacy`.
 
 ### Not done yet
 

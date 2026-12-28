@@ -12,6 +12,12 @@ final class AppModel {
     private(set) var recent: [Workout] = []
     private(set) var history: [Workout] = []
     private(set) var loaded = false
+    private(set) var goals: [Goal] = []
+    private(set) var measurements: [BodyMeasurement] = []
+    /// What the last Apple Health import did, in plain words.
+    private(set) var healthStatus: String?
+    private(set) var importingHealth = false
+    @ObservationIgnored let health = HealthImporter()
     var error: String?
     /// Alert title for `error`. Expected refusals say what happened rather than
     /// "Something went wrong".
@@ -45,11 +51,101 @@ final class AppModel {
             async let cats = store.categories()
             async let rec = store.recentWorkouts()
             async let all = store.allWorkouts()
-            let (e, c, r, h) = try await (ex, cats, rec, all)
+            async let gs = store.goals()
+            async let ms = store.measurements()
+            let (e, c, r, h, g, m) = try await (ex, cats, rec, all, gs, ms)
             (exercises, categories) = (e, c)
             (recent, history) = (Library.relabel(r, using: e), Library.relabel(h, using: e))
+            (goals, measurements) = (g, m)
         }
         loaded = true
+        if healthConnected { await importFromHealth() }
+    }
+
+    // MARK: Goals and body measurements
+
+    func reloadGoals() async {
+        await attempt {
+            async let gs = store.goals()
+            async let ms = store.measurements()
+            (goals, measurements) = try await (gs, ms)
+        }
+    }
+
+    /// Runs a change to goals, then reloads them. Returns false and sets `error` when it fails.
+    @discardableResult
+    func changeGoals(_ work: () async throws -> Void) async -> Bool {
+        do {
+            try await work()
+            await reloadGoals()
+            return true
+        } catch {
+            show(error)
+            return false
+        }
+    }
+
+    func progress(for goal: Goal, now: Date = Date()) -> GoalProgress {
+        GoalMath.progress(for: goal, measurements: measurements, workouts: history, exercises: exercises, now: now, calendar: calendar)
+    }
+
+    func exerciseName(for goal: Goal) -> String? { GoalMath.exerciseName(for: goal, in: exercises) }
+
+    func label(for goal: Goal) -> String { Metric.label(goal.metric, exerciseName: exerciseName(for: goal)) }
+
+    /// The latest reading of each kind, newest kind first.
+    var latestMeasurements: [BodyMeasurement] {
+        var latest: [String: BodyMeasurement] = [:]
+        for m in measurements where (latest[m.kind]?.measuredAt ?? .distantPast) <= m.measuredAt { latest[m.kind] = m }
+        let order = [Metric.weight, Metric.bodyFat]
+        return latest.values.sorted {
+            let a = order.firstIndex(of: $0.kind) ?? order.count, b = order.firstIndex(of: $1.kind) ?? order.count
+            return a == b ? $0.kind < $1.kind : a < b
+        }
+    }
+
+    var healthConnected: Bool { HealthImporter.isAvailable && health.isConnected(for: user.id) }
+
+    /// Asks for read access to weight and body fat (first time only), then imports.
+    func connectHealth() async {
+        guard HealthImporter.isAvailable else {
+            healthStatus = "Apple Health isn't available on this device."
+            return
+        }
+        do {
+            try await health.requestAccess(for: user.id)
+        } catch {
+            healthStatus = "Couldn't ask for Apple Health access: \(error.localizedDescription)"
+            return
+        }
+        await importFromHealth(full: true)
+    }
+
+    func disconnectHealth() {
+        health.disconnect(for: user.id)
+        healthStatus = nil
+    }
+
+    /// Imports weight and body fat samples. Samples already imported are
+    /// skipped (the database keys them on the HealthKit sample id).
+    func importFromHealth(full: Bool = false) async {
+        guard healthConnected, !importingHealth else { return }
+        importingHealth = true
+        defer { importingHealth = false }
+        do {
+            let readings = try await health.readings(for: user.id, full: full)
+            let rows = HealthImport.rows(readings, userId: user.id)
+            let added = try await store.importMeasurements(rows)
+            health.markImported(for: user.id)
+            if readings.isEmpty {
+                healthStatus = "No weight or body fat found in Apple Health. If you said no to access, turn it on in Settings > Health > Data Access & Devices > Gym."
+            } else {
+                healthStatus = added == 0 ? "Apple Health is up to date." : "Imported \(added) reading\(added == 1 ? "" : "s") from Apple Health."
+            }
+            if added > 0 { await reloadGoals() }
+        } catch {
+            healthStatus = "Couldn't import from Apple Health: \(error.localizedDescription)"
+        }
     }
 
     func reload(_ kind: CoachMessage.DataKind) async {

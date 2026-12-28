@@ -20,6 +20,9 @@ tools only.
 
 ## Phase 1: goals, measurements, progress
 
+Built: migration `20261228_goals_measurements.sql`, the connector tools
+([connector.md](connector.md)), and the iPhone Goals tab ([../ios/README.md](../ios/README.md)).
+
 - `body_measurements`: user, kind (weight_kg, body_fat_pct, waist_cm, or any
   other name), value, measured_at, source (`manual`, `apple_health`), and the
   source's own sample id so imports don't duplicate.
