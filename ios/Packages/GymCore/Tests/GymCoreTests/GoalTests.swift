@@ -122,6 +122,29 @@ struct WeeklyGoalTests {
         #expect(GoalMath.newGoalStart(metric: "weight_kg", points: [], workoutDates: [], now: set) == nil)
     }
 
+    @Test func tiedTimestampsPickTheSameReadingEverywhere() {
+        // Two readings at the same moment: the one that sorts last is "latest" for a new goal and for progress.
+        let tie = day("2026-12-20")
+        let pts = [GoalPoint(date: tie, value: 84.1), GoalPoint(date: tie, value: 83.7), point("2026-12-10", 88)]
+        #expect(GoalMath.newGoalStart(metric: "weight_kg", points: pts, workoutDates: [], now: set) == 83.7)
+        let p = GoalMath.progress(startValue: nil, targetValue: 80, targetDate: nil, startedAt: day("2026-12-19"), points: pts, now: set, calendar: melbourne)
+        #expect(p.current == 83.7)
+        #expect(p.start == 84.1) // the first of the tie, as the connector's stable sort gives
+        // Same answer whichever way the input arrives.
+        #expect(GoalMath.newGoalStart(metric: "weight_kg", points: pts.reversed(), workoutDates: [], now: set) == 84.1)
+    }
+
+    @Test func aDerivedStartFromTheDatabaseBeatsTheLoadedHistory() {
+        let goal = Goal(metric: "weight_kg", targetValue: 80, startedAt: set)
+        let loaded = [BodyMeasurement(kind: "weight_kg", value: 85, measuredAt: day("2026-12-26"))]
+        let p = GoalMath.progress(for: goal, measurements: loaded, workouts: [], exercises: [], now: day("2026-12-28"), calendar: melbourne, derivedStart: 90)
+        #expect(p.start == 90)
+        var saved = goal; saved.startValue = 88
+        #expect(GoalMath.progress(for: saved, measurements: loaded, workouts: [], exercises: [], now: day("2026-12-28"), calendar: melbourne, derivedStart: 90).start == 88)
+        let weekly = Goal(metric: "workouts_per_week", targetValue: 4, startedAt: set)
+        #expect(GoalMath.progress(for: weekly, measurements: [], workouts: [], exercises: [], now: day("2026-12-28"), calendar: melbourne, derivedStart: 2).start == 2)
+    }
+
     @Test func aWeeklyGoalSavedWithoutAStartCountsTheSevenDaysToWhenItWasSet() {
         let now = day("2026-12-24", 12)
         let all = dates + ["2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23"].map { day($0) }
@@ -247,6 +270,27 @@ struct GoalProgressTests {
         let daily = GoalMath.daily(points, calendar: melbourne)
         #expect(daily.map(\.value) == [84.9, 84.1]) // the day's last reading, so the chart ends on the current value
         #expect(daily.map(\.date) == [day("2026-12-27", 0), day("2026-12-28", 0)])
+    }
+
+    @Test func fewReadingsAllShowAndTheStartStaysVisible() {
+        let a = GoalPoint(date: day("2026-12-27", 7), value: 83.9), b = GoalPoint(date: day("2026-12-27", 21), value: 84.6)
+        let few = GoalMath.chartPoints([b, a], startedAt: day("2026-12-27", 0), calendar: melbourne)
+        #expect(few.map(\.value) == [83.9, 84.6])
+        #expect(GoalMath.chartDescription(few, metric: "weight_kg", label: "Body weight") == "Body weight: 83.9 kg → 84.6 kg, 2 readings")
+        // A long history is one a day, but the goal's start day keeps its first reading.
+        let many = (1...70).map { GoalPoint(date: day("2026-10-\(String(format: "%02d", min($0, 28)))", $0 % 24), value: 90 - Double($0) * 0.01) }
+            + [a, b]
+        let shown = GoalMath.chartPoints(many, startedAt: day("2026-12-27", 0), calendar: melbourne)
+        #expect(shown.contains { $0.value == 83.9 } && shown.contains { $0.value == 84.6 })
+        #expect(shown.map(\.date) == shown.map(\.date).sorted())
+    }
+
+    @Test func noReadingsHintAtAppleHealthOnlyForWeightAndBodyFat() {
+        let p = GoalMath.progress(startValue: nil, targetValue: 10, targetDate: nil, startedAt: now, points: [], now: now, calendar: melbourne)
+        #expect(GoalMath.paceText(p, metric: "weight_kg", targetDate: nil, status: .active).contains("Apple Health"))
+        #expect(GoalMath.paceText(p, metric: "body_fat_pct", targetDate: nil, status: .active).contains("Apple Health"))
+        #expect(!GoalMath.paceText(p, metric: "steps", targetDate: nil, status: .active).contains("Apple Health"))
+        #expect(!GoalMath.paceText(p, metric: "waist_cm", targetDate: nil, status: .active).contains("Apple Health"))
     }
 
     @Test func reachingAnIncreaseTarget() {

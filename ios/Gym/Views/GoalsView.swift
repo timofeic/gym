@@ -235,9 +235,10 @@ struct GoalDetailView: View {
                     .chartXScale(range: .plotDimension(startPadding: 12, endPadding: 24))
                     .padding(.horizontal, 4)
                     .frame(height: 220)
+                    .accessibilityLabel(GoalMath.chartDescription(shown, metric: goal.metric, label: model.label(for: goal)))
                     .accessibilityIdentifier("goalChart")
                 }
-                if let trend = GoalMath.trendText(p, metric: goal.metric) { Text(trend).font(.subheadline) }
+                if goal.status != .dropped, let trend = GoalMath.trendText(p, metric: goal.metric) { Text(trend).font(.subheadline) }
                 Text(GoalMath.paceText(p, metric: goal.metric, targetDate: goal.targetDate, status: goal.status))
                     .font(.subheadline).accessibilityIdentifier("goalPace")
                 if goal.metric == Metric.oneRepMax {
@@ -276,13 +277,14 @@ struct GoalDetailView: View {
         .sheet(item: $editing) { GoalEditor(mode: $0) }
     }
 
-    /// From 4 weeks before the goal was set. Body measurements show one
-    /// reading a day, like the 1RM's best set a day.
+    /// From 4 weeks before the goal was set. A body measurement shows every
+    /// reading when there are few, else one a day plus the goal's start
+    /// reading (GoalMath.chartPoints); the 1RM shows its best set a day.
     private func chartPoints(_ goal: Goal, _ p: GoalProgress) -> [GoalPoint] {
         let from = min(goal.startedAt, Date()).addingTimeInterval(-GoalMath.trendDays * 86_400)
         let points = p.points.filter { $0.date >= from }
         let isMeasurement = goal.metric != Metric.oneRepMax && goal.metric != Metric.workoutsPerWeek
-        return Array((isMeasurement ? GoalMath.daily(points, calendar: model.calendar) : points).suffix(200))
+        return Array((isMeasurement ? GoalMath.chartPoints(points, startedAt: goal.startedAt, calendar: model.calendar) : points).suffix(200))
     }
 
     private func yDomain(_ points: [GoalPoint], target: Double) -> ClosedRange<Double> {
@@ -295,7 +297,7 @@ struct GoalDetailView: View {
     private func setStatus(_ goal: Goal, _ status: GoalStatus) async {
         if status == .active, let other = GoalMath.reactivationClash(goal, in: model.goals, exercises: model.exercises) {
             model.errorTitle = "Can't make this goal active"
-            model.error = "There's already an active goal for \(model.label(for: other)) (target \(Metric.format(other.targetValue, other.metric))). Mark that one achieved or drop it first."
+            model.error = "You already have an active goal: \(model.label(for: other)), target \(Metric.format(other.targetValue, other.metric)). Mark that one achieved or drop it first."
             return
         }
         var g = goal
@@ -312,17 +314,18 @@ struct MeasurementHistoryView: View {
 
     var body: some View {
         let rows = model.measurements.filter { $0.kind == kind }
-        let daily = GoalMath.daily(rows.map { GoalPoint(date: $0.measuredAt, value: $0.value) }, calendar: model.calendar)
+        let plotted = GoalMath.chartPoints(rows.map { GoalPoint(date: $0.measuredAt, value: $0.value) }, calendar: model.calendar)
         List {
-            if daily.count > 1 {
-                Chart(daily) { pt in
-                    LineMark(x: .value("Date", pt.date, unit: .day), y: .value(Metric.label(kind), pt.value))
-                    PointMark(x: .value("Date", pt.date, unit: .day), y: .value(Metric.label(kind), pt.value))
+            if plotted.count > 1 {
+                Chart(plotted) { pt in
+                    LineMark(x: .value("Date", pt.date), y: .value(Metric.label(kind), pt.value))
+                    PointMark(x: .value("Date", pt.date), y: .value(Metric.label(kind), pt.value))
                 }
                 .chartYScale(domain: .automatic(includesZero: false))
                 .chartXScale(range: .plotDimension(startPadding: 12, endPadding: 24))
                 .padding(.horizontal, 4)
                 .frame(height: 200)
+                .accessibilityLabel(GoalMath.chartDescription(plotted, metric: kind, label: Metric.label(kind)))
                 .accessibilityIdentifier("measurementChart")
             }
             ForEach(rows.reversed()) { m in
@@ -406,7 +409,7 @@ struct GoalEditor: View {
                 if let goal = editingGoal {
                     Section { Text(model.label(for: goal)).font(.headline) }
                 } else {
-                    Section("Goal for") {
+                    Section {
                         Picker("Goal for", selection: $kind) {
                             ForEach(Kind.allCases) { Text($0.title).tag($0) }
                         }
@@ -423,7 +426,7 @@ struct GoalEditor: View {
                 Section {
                     HStack {
                         TextField("Target", text: $target).keyboardType(.decimalPad).accessibilityIdentifier("goalTargetField")
-                        Text(Metric.unit(metric).isEmpty ? "a week" : Metric.unit(metric)).foregroundStyle(.secondary)
+                        Text(metric == Metric.workoutsPerWeek ? "a week" : Metric.unit(metric)).foregroundStyle(.secondary)
                     }
                     if editingGoal != nil {
                         HStack {

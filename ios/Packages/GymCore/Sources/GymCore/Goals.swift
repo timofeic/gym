@@ -247,7 +247,16 @@ public enum GoalMath {
     /// `weeklyGoalStart`.
     public static func goalStart(_ startValue: Double?, startedAt: Date, points: [GoalPoint]) -> Double? {
         if let startValue { return startValue }
-        return points.sorted { $0.date < $1.date }.first { $0.date >= startedAt }.map { round1($0.value) }
+        return oldestFirst(points).first { $0.date >= startedAt }.map { round1($0.value) }
+    }
+
+    /// Oldest first, and readings at the same moment keep the order they came
+    /// in. The connector's sort is stable too, so ties pick the same reading
+    /// as the "latest" and as the "first" in the app and in Claude.
+    static func oldestFirst(_ points: [GoalPoint]) -> [GoalPoint] {
+        points.enumerated().sorted { a, b in
+            a.element.date != b.element.date ? a.element.date < b.element.date : a.offset < b.offset
+        }.map(\.element)
     }
 
     /// A workouts-per-week goal's start: the one saved (a new goal saves the
@@ -261,7 +270,7 @@ public enum GoalMath {
     /// per week, else the latest reading, else nil.
     public static func newGoalStart(metric: String, points: [GoalPoint], workoutDates: [Date], now: Date) -> Double? {
         if metric == Metric.workoutsPerWeek { return Double(workoutsInWeek(workoutDates, to: now)) }
-        return points.max { $0.date < $1.date }.map { round1($0.value) }
+        return oldestFirst(points).last.map { round1($0.value) }
     }
 
     /// `newGoalStart` for a draft goal, from the app's data.
@@ -290,6 +299,34 @@ public enum GoalMath {
         return last.map { GoalPoint(date: $0.key, value: $0.value.value) }.sorted { $0.date < $1.date }
     }
 
+    /// What a measurement chart plots: every reading when there are few (so
+    /// two on one day both show, and the first isn't hidden), else one a day
+    /// plus the start reading, the first on or after the goal was set.
+    public static func chartPoints(_ points: [GoalPoint], startedAt: Date? = nil, calendar cal: Calendar,
+                                   plotAllUpTo limit: Int = 60) -> [GoalPoint] {
+        let sorted = oldestFirst(points)
+        if sorted.count <= limit { return sorted }
+        var shown = daily(sorted, calendar: cal)
+        if let startedAt, let first = sorted.first(where: { $0.date >= startedAt }) {
+            // Both readings of the start day keep their own time, so the start isn't hidden by the day's last.
+            let dayStart = cal.startOfDay(for: first.date)
+            let thatDay = sorted.filter { cal.startOfDay(for: $0.date) == dayStart }
+            if thatDay.count > 1, let last = thatDay.last {
+                shown.removeAll { $0.date == dayStart }
+                shown += [first, last]
+                shown = oldestFirst(shown)
+            }
+        }
+        return shown
+    }
+
+    /// What a chart says to VoiceOver: start → current, and how many readings.
+    public static func chartDescription(_ points: [GoalPoint], metric: String, label: String) -> String {
+        guard let first = points.first, let last = points.last else { return "\(label): no readings" }
+        let n = points.count == 1 ? "1 reading" : "\(points.count) readings"
+        return "\(label): \(Metric.format(first.value, metric)) → \(Metric.format(last.value, metric)), \(n)"
+    }
+
     /// Where a goal stands. The start is `goalStart`; with only readings
     /// from before the goal, it's the latest one (so 0% of the way). Weekly
     /// goals pass `weeklyGoalStart`. The trend is the
@@ -297,7 +334,7 @@ public enum GoalMath {
     /// reaches the target by the end of its date.
     public static func progress(startValue: Double?, targetValue target: Double, targetDate: String?, startedAt: Date,
                                 points input: [GoalPoint], now: Date, calendar cal: Calendar) -> GoalProgress {
-        let points = input.sorted { $0.date < $1.date }
+        let points = oldestFirst(input)
         guard let last = points.last else {
             return GoalProgress(start: startValue.map(round1), current: nil, target: target, percent: nil, reached: false,
                                 trendPerWeek: nil, pace: .noData, projectedDate: nil, neededPerWeek: nil, points: [])
@@ -362,11 +399,16 @@ public enum GoalMath {
         }
     }
 
+    /// `derivedStart` is the start worked out straight from the database (the
+    /// first reading on or after the goal, or the 7 days' workout count) for a
+    /// goal saved without one, so a long history can't move it. Without it, the
+    /// loaded readings and workouts are used.
     public static func progress(for goal: Goal, measurements: [BodyMeasurement], workouts: [Workout],
-                                exercises: [Exercise], now: Date, calendar cal: Calendar) -> GoalProgress {
+                                exercises: [Exercise], now: Date, calendar cal: Calendar, derivedStart: Double? = nil) -> GoalProgress {
+        let saved = goal.startValue ?? derivedStart
         let start = goal.metric == Metric.workoutsPerWeek
-            ? weeklyGoalStart(goal.startValue, startedAt: goal.startedAt, workoutDates: workouts.map(\.date))
-            : goal.startValue
+            ? weeklyGoalStart(saved, startedAt: goal.startedAt, workoutDates: workouts.map(\.date))
+            : saved
         return progress(startValue: start, targetValue: goal.targetValue, targetDate: goal.targetDate, startedAt: goal.startedAt,
                  points: series(for: goal, measurements: measurements, workouts: workouts, exercises: exercises, now: now, calendar: cal),
                  now: now, calendar: cal)
@@ -423,7 +465,8 @@ public enum GoalMath {
         case .noData:
             return metric == Metric.oneRepMax ? "Log this exercise to see progress"
                 : metric == Metric.workoutsPerWeek ? "Log a workout to see progress"
-                : "No readings yet: log one through Claude or import from Apple Health"
+                : [Metric.weight, Metric.bodyFat].contains(metric) ? "No readings yet: log one through Claude or import from Apple Health"
+                : "No readings yet: log one through Claude"
         }
     }
 

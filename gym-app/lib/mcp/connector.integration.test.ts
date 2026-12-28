@@ -354,7 +354,7 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
     it('logs "bench 3 sets of 8 at 60" with a loose name', async () => {
       const r = await call(token, 'log_workout', { entries: [{ exercise: 'bench', sets: 3, reps: 8, weight: 60 }] })
       expect(r.isError).toBe(false)
-      expect(r.text).toMatch(/^Saved a new workout for Today \(\d{4}-\d{2}-\d{2}\): Bench Press, 3 sets of 8 at 60 kg\.\n  ids: workout [0-9a-f-]{36}$/)
+      expect(r.text).toMatch(/^Saved a new workout for today \(\d{4}-\d{2}-\d{2}\): Bench Press, 3 sets of 8 at 60 kg\.\n  ids: workout [0-9a-f-]{36}$/)
       const recent = await call(token, 'recent_workouts', { limit: 1 })
       expect(recent.text).toContain('Bench Press, 3 sets of 8 at 60 kg')
       expect(recent.data.workouts[0].exercises).toEqual([{ entryId: expect.any(String), name: 'Bench Press', sets: 3, reps: 8, weightKg: 60 }])
@@ -621,7 +621,7 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
     it('refuses unbelievable measurements and saves nothing', async () => {
       const r = await call(token, 'log_measurement', { kind: 'weight', value: 842 })
       expect(r.isError).toBe(true)
-      expect(r.text).toMatch(/^Not saved. weight must be between 20 and 400 kg/)
+      expect(r.text).toMatch(/^Not saved. Weight must be between 20 and 400 kg/)
       const r2 = await call(token, 'log_measurement', { kind: 'body fat', value: 0.18 })
       expect(r2.isError).toBe(true)
       expect((await call(token, 'measurements', { kind: 'weight' })).data.measurements).toHaveLength(1)
@@ -712,6 +712,21 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       expect(del.isError).toBe(false)
       expect((await call(token, 'list_goals', {})).data.goals).toHaveLength(2)
       expect((await call(token, 'delete_goal', { goal_id: fat.id })).isError).toBe(true)
+    })
+
+    it('a goal set with nothing on record shows the same derived start in list_goals and goal_progress', async () => {
+      const ivy = await newUser('ivy')
+      const t = (await connect(ivy.id)).access_token
+      const set = await call(t, 'set_goal', { metric: 'waist', target: 80 })
+      expect(set.text).toContain('no start yet')
+      await call(t, 'log_measurement', { kind: 'waist', value: 90.4 })
+      await call(t, 'log_measurement', { kind: 'waist', value: 89.8 })
+      const list = await call(t, 'list_goals', {})
+      expect(list.text).toContain('start 90.4 cm')
+      expect(list.data.goals[0].start).toBe(90.4)
+      const p = await call(t, 'goal_progress', { goal_id: set.data.goal.id })
+      expect(p.data.goals[0]).toMatchObject({ start: 90.4, current: 89.8 })
+      expect((await call(t, 'update_goal', { goal_id: set.data.goal.id, target: 78 })).text).toContain('start 90.4 cm')
     })
 
     it('Apple Health samples (imported by the app) count, and the same sample twice is one row', async () => {

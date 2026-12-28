@@ -218,6 +218,22 @@ struct GymStore: Sendable {
         return newestFirst.reversed()
     }
 
+    /// The earliest reading of a kind on or after `since`, asked of the server
+    /// directly so a long history (more than the app pages in) can't move it.
+    func firstMeasurement(kind: String, since: Date) async throws -> BodyMeasurement? {
+        let rows: [BodyMeasurement] = try await db.from("body_measurements")
+            .select("id, kind, value, measured_at, source, source_sample_id, note")
+            .is("deleted_at", value: nil).eq("kind", value: kind).gte("measured_at", value: since)
+            .order("measured_at").order("id").limit(1).execute().value
+        return rows.first
+    }
+
+    /// How many workouts fall after `after` and up to `upTo`. A count, so no row limit applies.
+    func workoutCount(after: Date, upTo: Date) async throws -> Int {
+        try await db.from("workouts").select("id", head: true, count: .exact)
+            .gt("date", value: after).lte("date", value: upTo).execute().count ?? 0
+    }
+
     /// Every field a goal's editor can change. Nil dates and notes are sent as
     /// null, so clearing them in the editor clears them in the database.
     private struct GoalFields: Encodable {

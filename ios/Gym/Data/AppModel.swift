@@ -14,6 +14,9 @@ final class AppModel {
     private(set) var loaded = false
     private(set) var goals: [Goal] = []
     private(set) var measurements: [BodyMeasurement] = []
+    /// Starts worked out straight from the database for goals saved without one
+    /// (GoalMath.progress(for:derivedStart:)), so they match Claude whatever the history size.
+    private(set) var derivedStarts: [UUID: Double] = [:]
     /// What the last Apple Health import did, in plain words.
     private(set) var healthStatus: String?
     private(set) var importingHealth = false
@@ -57,6 +60,7 @@ final class AppModel {
             (exercises, categories) = (e, c)
             (recent, history) = (Library.relabel(r, using: e), Library.relabel(h, using: e))
             (goals, measurements) = (g, m)
+            derivedStarts = try await loadDerivedStarts(g)
         }
         loaded = true
         if healthConnected { await importFromHealth() }
@@ -69,7 +73,23 @@ final class AppModel {
             async let gs = store.goals()
             async let ms = store.measurements()
             (goals, measurements) = try await (gs, ms)
+            derivedStarts = try await loadDerivedStarts(goals)
         }
+    }
+
+    /// For each goal saved without a start: the first reading on or after it
+    /// was set, or for workouts per week the count in the 7 days before. Read
+    /// only, one small query each, the same rule as the connector's.
+    private func loadDerivedStarts(_ goals: [Goal]) async throws -> [UUID: Double] {
+        var out: [UUID: Double] = [:]
+        for g in goals where g.startValue == nil && g.metric != Metric.oneRepMax {
+            if g.metric == Metric.workoutsPerWeek {
+                out[g.id] = Double(try await store.workoutCount(after: g.startedAt.addingTimeInterval(-7 * 86_400), upTo: g.startedAt))
+            } else if let first = try await store.firstMeasurement(kind: g.metric, since: g.startedAt) {
+                out[g.id] = GoalMath.round1(first.value)
+            }
+        }
+        return out
     }
 
     /// Everything goal progress uses: goals, readings, and the workouts and
@@ -88,6 +108,7 @@ final class AppModel {
             let (g, m, e, r, h) = try await (gs, ms, ex, rec, all)
             (goals, measurements, exercises) = (g, m, e)
             (recent, history) = (Library.relabel(r, using: e), Library.relabel(h, using: e))
+            derivedStarts = try await loadDerivedStarts(g)
         }
     }
 
@@ -109,7 +130,7 @@ final class AppModel {
     }
 
     func progress(for goal: Goal, now: Date = Date()) -> GoalProgress {
-        GoalMath.progress(for: goal, measurements: measurements, workouts: history, exercises: exercises, now: now, calendar: calendar)
+        GoalMath.progress(for: goal, measurements: measurements, workouts: history, exercises: exercises, now: now, calendar: calendar, derivedStart: derivedStarts[goal.id])
     }
 
     func newGoalStart(for goal: Goal, now: Date = Date()) -> Double? {

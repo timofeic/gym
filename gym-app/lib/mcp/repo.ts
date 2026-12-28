@@ -53,6 +53,8 @@ export interface GymRepo {
   logWorkout(entries: Entry[], when?: Date): Promise<{ id: string; date: string }>
   recentWorkouts(limit: number): Promise<WorkoutRow[]>
   workoutsBetween(start: Date, end: Date): Promise<WorkoutRow[]>
+  /** How many workouts fall after `after` and up to `upTo`. A count, so no row limit applies. */
+  countWorkouts(after: Date, upTo: Date): Promise<number>
   exerciseHistory(exerciseId: string): Promise<HistoryEntry[]>
   // Changing workouts. Row level security hides other people's rows, so these
   // find nothing (and change nothing) for someone else's ids.
@@ -72,6 +74,8 @@ export interface GymRepo {
   deleteGoal(id: string): Promise<boolean>
   /** Newest first. */
   measurements(opts: { kind?: string; since?: Date; limit?: number }): Promise<MeasurementRow[]>
+  /** The earliest reading of this kind on or after `since`, whatever the history size. */
+  firstMeasurement(kind: string, since: Date): Promise<MeasurementRow | null>
   insertMeasurement(row: { kind: string; value: number; measured_at?: string; note?: string | null }): Promise<MeasurementRow>
   getMeasurement(id: string): Promise<MeasurementRow | null>
   updateMeasurement(id: string, patch: { value?: number; measured_at?: string; note?: string | null }): Promise<MeasurementRow | null>
@@ -143,6 +147,12 @@ export async function supabaseRepo(opts: {
           .order('date', { ascending: false }),
       ) as unknown as WorkoutRow[]
     },
+    async countWorkouts(after, upTo) {
+      const res = await db.from('workouts').select('id', { count: 'exact', head: true })
+        .gt('date', after.toISOString()).lte('date', upTo.toISOString())
+      if (res.error) throw new Error(res.error.message)
+      return res.count ?? 0
+    },
     async exerciseHistory(exerciseId) {
       const rows = must(
         await db.from('workout_exercises').select('sets,reps,weight,workouts(date)').eq('exercise_id', exerciseId),
@@ -207,6 +217,13 @@ export async function supabaseRepo(opts: {
       if (kind) q = q.eq('kind', kind)
       if (since) q = q.gte('measured_at', since.toISOString())
       return must(await q.order('measured_at', { ascending: false }).limit(limit ?? 1000))
+    },
+    async firstMeasurement(kind, since) {
+      const rows = must(
+        await db.from('body_measurements').select('*').is('deleted_at', null).eq('kind', kind)
+          .gte('measured_at', since.toISOString()).order('measured_at', { ascending: true }).order('id', { ascending: true }).limit(1),
+      ) as MeasurementRow[]
+      return rows[0] ?? null
     },
     async insertMeasurement(row) {
       return must(await db.from('body_measurements').insert({ ...row, user_id: userId, source: 'manual' }).select('*').single())

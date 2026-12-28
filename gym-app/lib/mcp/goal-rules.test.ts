@@ -29,10 +29,16 @@ function fakeRepo(exercises: Exercise[], measurements: MeasurementRow[] = [], wo
     goals,
     allExercises: async () => exercises,
     exerciseHistory: async () => [],
-    workoutsBetween: async (from: Date, to: Date) => workoutDates
-      .filter(d => new Date(d) >= from && new Date(d) < to).map((date, i) => ({ id: `w${i}`, date })),
-    measurements: async () => [...measurements].filter(m => !m.deleted_at)
-      .sort((a, b) => (a.measured_at < b.measured_at ? 1 : -1)),
+    // Like the server: newest first, and at most 1000 rows.
+    workoutsBetween: async (from: Date, to: Date) => [...workoutDates].sort().reverse()
+      .filter(d => new Date(d) >= from && new Date(d) < to).slice(0, 1000).map((date, i) => ({ id: `w${i}`, date })),
+    countWorkouts: async (after: Date, upTo: Date) => workoutDates.filter(d => new Date(d) > after && new Date(d) <= upTo).length,
+    measurements: async (o: { kind?: string; since?: Date; limit?: number } = {}) => [...measurements]
+      .filter(m => !m.deleted_at && (!o.kind || m.kind === o.kind) && (!o.since || new Date(m.measured_at) >= o.since))
+      .sort((a, b) => (a.measured_at < b.measured_at ? 1 : -1)).slice(0, o.limit ?? 1000),
+    firstMeasurement: async (kind: string, since: Date) => [...measurements]
+      .filter(m => !m.deleted_at && m.kind === kind && new Date(m.measured_at) >= since)
+      .sort((a, b) => (a.measured_at < b.measured_at ? -1 : 1))[0] ?? null,
     insertMeasurement: async (row: Partial<MeasurementRow>) => {
       const m = {
         id: `m${measurements.length + 1}`, user_id: ME, source: 'manual', source_sample_id: null, note: null, deleted_at: null,
@@ -185,6 +191,75 @@ describe('a goal set with nothing on record', () => {
     expect((await tools.deleteMeasurement(W1)).isError).toBeFalsy()
     expect((await start())[0].start).toBe(83.9)
     expect(f.goalWrites).toEqual([])
+  })
+})
+
+describe('a startless goal with a long history', () => {
+  it('starts from the first reading after it was set even with more than 1000 readings', async () => {
+    const t0 = Date.UTC(2026, 5, 1)
+    const rows = Array.from({ length: 1100 }, (_, i) => ({
+      id: `m${i}`, user_id: ME, kind: 'weight_kg', value: 90 - i * 0.01, measured_at: new Date(t0 + i * 3_600_000).toISOString(),
+      source: 'manual' as const, source_sample_id: null, note: null, deleted_at: null,
+    }))
+    const f = fakeRepo([], rows)
+    f.goals.push(goalRow({ id: 'g', metric: 'weight_kg', target_value: 80, started_at: new Date(t0 - 1000).toISOString() }))
+    const tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
+    const p = (await tools.goalProgress('g')).data!.goals as { start: number }[]
+    expect(p[0].start).toBe(90)
+    expect((await tools.listGoals()).text).toContain('start 90 kg')
+  })
+
+  it('a weekly goal with no saved start counts the 7 days before it was set, however many workouts came later', async () => {
+    const startedAt = new Date('2026-06-15T00:00:00Z')
+    const before = ['2026-06-09', '2026-06-11', '2026-06-13'].map(d => `${d}T00:00:00Z`)
+    const later = Array.from({ length: 1100 }, (_, i) => new Date(Date.UTC(2026, 5, 16) + i * 3_600_000).toISOString())
+    const f = fakeRepo([], [], [...before, ...later])
+    f.goals.push(goalRow({ id: 'g', metric: 'workouts_per_week', target_value: 4, started_at: startedAt.toISOString() }))
+    const tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
+    const p = (await tools.goalProgress('g')).data!.goals as { start: number }[]
+    expect(p[0].start).toBe(3)
+    expect((await tools.listGoals()).text).toContain('start 3 workouts')
+  })
+})
+
+describe('goal lines show the derived start', () => {
+  const m = { id: 'r1', user_id: ME, kind: 'weight_kg', value: 83.9, measured_at: '2026-12-27T10:00:00Z', source: 'apple_health' as const, source_sample_id: null, note: null, deleted_at: null }
+  it('list_goals, set_goal and update_goal agree with goal_progress', async () => {
+    const f = fakeRepo([], [m])
+    f.goals.push(goalRow({ id: 'g', metric: 'body_fat_pct', start_value: null, target_value: 15 }))
+    f.goals.push(goalRow({ id: 'w', metric: 'weight_kg', start_value: null, target_value: 80, started_at: '2026-12-27T00:00:00Z' }))
+    const tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
+    const list = (await tools.listGoals()).text
+    expect(list).toMatch(/Body weight: 80 kg, start 83\.9 kg/)
+    expect(list).toMatch(/Body fat: 15%, no start yet/)
+    expect((await tools.updateGoal({ goalId: 'w', target: 78 })).text).toContain('start 83.9 kg')
+    f.goals.length = 0
+    expect((await tools.setGoal({ metric: 'weight_kg', target: 80 })).text).toContain('start 83.9 kg')
+  })
+})
+
+describe('the Apple Health hint', () => {
+  it('only shows for weight and body fat', async () => {
+    const f = fakeRepo([])
+    f.goals.push(goalRow({ id: 'a', metric: 'weight_kg' }), goalRow({ id: 'b', metric: 'steps', target_value: 1000 }))
+    const tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
+    expect((await tools.goalProgress('a')).text).toContain('Apple Health')
+    const steps = (await tools.goalProgress('b')).text
+    expect(steps).toContain('log_measurement')
+    expect(steps).not.toContain('Apple Health')
+  })
+})
+
+describe('wording', () => {
+  const m = { id: '55555555-5555-4555-8555-555555555555', user_id: ME, kind: 'weight_kg', value: 70, measured_at: '2026-12-28T01:00:00Z', source: 'manual' as const, source_sample_id: null, note: null, deleted_at: null }
+  it('keeps day words and labels lower case mid-sentence and capitalises after a full stop', async () => {
+    const bench: Exercise = { id: BENCH, name: 'Bench Press', is_default: true, user_id: null, parent_exercise_id: null }
+    const f = fakeRepo([bench], [m])
+    const tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
+    const bad = await tools.setGoal({ exercise: 'bench press', target: 1000 })
+    expect(bad.text).toMatch(/^Not saved\. A 1RM target must be/)
+    expect((await tools.setGoal({ metric: 'workouts_per_week', target: 40 })).text).toMatch(/^Not saved\. Workouts per week must/)
+    expect((await tools.deleteMeasurement(m.id)).text).toMatch(/^Deleted body weight 70 kg from today \(2026-12-28\)/)
   })
 })
 
