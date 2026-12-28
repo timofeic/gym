@@ -1,0 +1,216 @@
+import Foundation
+import Testing
+@testable import GymCore
+
+// Same cases as gym-app/lib/mcp/goals.test.ts, so the app and Claude agree.
+
+private let melbourne = Stats.calendar(TimeZone(identifier: "Australia/Melbourne")!)
+
+private func day(_ iso: String, _ hour: Int = 8) -> Date {
+    let p = iso.split(separator: "-").map { Int($0)! }
+    return melbourne.date(from: DateComponents(year: p[0], month: p[1], day: p[2], hour: hour))!
+}
+
+private func point(_ iso: String, _ value: Double) -> GoalPoint { GoalPoint(date: day(iso), value: value) }
+
+@Suite("Estimated 1RM")
+struct OneRepMaxTests {
+    @Test func epley() {
+        #expect(abs(GoalMath.estimatedOneRepMax(weight: 85, reps: 5) - 99.1667) < 0.001)
+        #expect(GoalMath.estimatedOneRepMax(weight: 60, reps: 8) == 76)
+    }
+
+    @Test func aSingleIsTheWeightLifted() {
+        #expect(GoalMath.estimatedOneRepMax(weight: 100, reps: 1) == 100)
+    }
+
+    @Test func bestSetOfEachDayInTheLocalTimeZone() {
+        let bench = UUID(), copy = UUID(), squat = UUID()
+        func w(_ date: Date, _ id: UUID, _ reps: Int, _ weight: Double) -> Workout {
+            Workout(date: date, entries: [WorkoutEntry(exerciseId: id, name: "x", sets: 3, reps: reps, weight: weight)])
+        }
+        let workouts = [
+            w(day("2026-12-01"), bench, 5, 85),       // 99.17
+            w(day("2026-12-01", 9), bench, 1, 95),    // 95
+            w(day("2026-12-04"), copy, 8, 60),        // 76, the person's edited copy
+            w(day("2026-12-04", 23), bench, 3, 80),   // 88, still the 4th in Melbourne
+            w(day("2026-12-05"), squat, 5, 140),      // another exercise
+        ]
+        let series = GoalMath.oneRepMaxSeries(workouts, exerciseIds: [bench, copy], calendar: melbourne)
+        #expect(series.map { GoalMath.round1($0.value) } == [99.2, 88])
+    }
+
+    @Test func familyIncludesTheBuiltInAndTheEditedCopy() {
+        let builtIn = Exercise(name: "Bench Press", isDefault: true)
+        let copy = Exercise(name: "Bench Press", userId: UUID(), parentExerciseId: builtIn.id)
+        let other = Exercise(name: "Squat", isDefault: true)
+        #expect(GoalMath.exerciseFamily(builtIn.id, in: [copy, other]) == [builtIn.id, copy.id])
+        #expect(GoalMath.exerciseFamily(copy.id, in: [copy, other]) == [builtIn.id, copy.id])
+    }
+}
+
+@Suite("Metrics")
+struct MetricTests {
+    @Test func labelsAndUnits() {
+        #expect(Metric.label("weight_kg") == "Body weight")
+        #expect(Metric.label("body_fat_pct") == "Body fat")
+        #expect(Metric.label("exercise_1rm", exerciseName: "Bench Press") == "Bench Press 1RM (estimated)")
+        #expect(Metric.label("workouts_per_week") == "Workouts per week")
+        #expect(Metric.label("resting_heart_rate") == "Resting heart rate")
+        #expect(Metric.unit("weight_kg") == "kg")
+        #expect(Metric.unit("exercise_1rm") == "kg")
+        #expect(Metric.unit("body_fat_pct") == "%")
+        #expect(Metric.unit("waist_cm") == "cm")
+        #expect(Metric.unit("workouts_per_week") == "")
+        #expect(Metric.format(84.25, "weight_kg") == "84.3 kg")
+        #expect(Metric.format(18.5, "body_fat_pct") == "18.5%")
+        #expect(Metric.format(3, "workouts_per_week") == "3 workouts")
+    }
+
+    @Test func targetsMustBeBelievable() {
+        #expect(Metric.targetProblems("weight_kg", 80).isEmpty)
+        #expect(Metric.targetProblems("weight_kg", 8000) == ["Target weight must be between 20 and 400 kg"])
+        #expect(Metric.targetProblems("body_fat_pct", 0.1) == ["Target body fat must be between 2 and 75 %"])
+        #expect(Metric.targetProblems("exercise_1rm", 0) == ["A 1RM target must be between 1 and 1000 kg"])
+        #expect(Metric.targetProblems("workouts_per_week", 20) == ["Workouts per week must be between 1 and 14"])
+    }
+
+    @Test func oneActiveGoalPerMetric() {
+        let bench = UUID()
+        let goals = [
+            Goal(metric: "weight_kg", targetValue: 80),
+            Goal(metric: "exercise_1rm", exerciseId: bench, targetValue: 100),
+            Goal(metric: "body_fat_pct", targetValue: 10, status: .dropped),
+        ]
+        #expect(GoalMath.clash(metric: "weight_kg", exerciseId: nil, in: goals) != nil)
+        #expect(GoalMath.clash(metric: "exercise_1rm", exerciseId: bench, in: goals) != nil)
+        #expect(GoalMath.clash(metric: "exercise_1rm", exerciseId: UUID(), in: goals) == nil)
+        #expect(GoalMath.clash(metric: "body_fat_pct", exerciseId: nil, in: goals) == nil)
+    }
+}
+
+@Suite("Workouts per week")
+struct WorkoutsPerWeekTests {
+    @Test func lastSevenDaysAndWeeklyCountsFromSunday() {
+        let now = day("2026-12-17", 12) // a Thursday
+        let dates = ["2026-12-01", "2026-12-03", "2026-12-08", "2026-12-10", "2026-12-12", "2026-12-15", "2026-12-16"].map { day($0) }
+        let series = GoalMath.workoutsPerWeekSeries(dates, now: now, calendar: melbourne)
+        #expect(series.map(\.value) == [2, 3, 3])
+        #expect(series[0].date == day("2026-11-29", 0))
+        #expect(series[2].date == now)
+    }
+}
+
+@Suite("Goal progress")
+struct GoalProgressTests {
+    let now = day("2026-12-28", 12)
+
+    @Test func losingWeight() {
+        let points = [point("2026-12-01", 88), point("2026-12-07", 87), point("2026-12-14", 86), point("2026-12-21", 85), point("2026-12-28", 84)]
+        let p = GoalMath.progress(startValue: 88, targetValue: 80, targetDate: "2027-04-01", startedAt: day("2026-12-01"),
+                                  points: points, now: now, calendar: melbourne)
+        #expect(p.start == 88)
+        #expect(p.current == 84)
+        #expect(p.percent == 50)
+        #expect(!p.reached)
+        #expect(abs(p.trendPerWeek! + 1) < 0.05)
+        #expect(p.pace == .onPace)
+        #expect(p.projectedDate! >= "2027-01-24" && p.projectedDate! <= "2027-01-27")
+        #expect(abs(p.neededPerWeek! - (-4 / (94.0 / 7))) < 0.05)
+    }
+
+    @Test func behindWhenTheTrendArrivesAfterTheDate() {
+        let p = GoalMath.progress(startValue: 88, targetValue: 80, targetDate: "2027-01-31", startedAt: day("2026-12-01"),
+                                  points: [point("2026-12-01", 88), point("2026-12-28", 87.5)], now: now, calendar: melbourne)
+        #expect(p.pace == .behind)
+        #expect(p.projectedDate! > "2027-01-31")
+    }
+
+    @Test func notMovingWhenTheTrendGoesTheWrongWay() {
+        let p = GoalMath.progress(startValue: 84, targetValue: 80, targetDate: nil, startedAt: day("2026-12-10"),
+                                  points: [point("2026-12-10", 84), point("2026-12-27", 85)], now: now, calendar: melbourne)
+        #expect(p.pace == .notMoving)
+        #expect(p.projectedDate == nil)
+        #expect(p.percent == 0)
+    }
+
+    @Test func onlyTheLastFourWeeksCountForTheTrend() {
+        let p = GoalMath.progress(startValue: 100, targetValue: 80, targetDate: nil, startedAt: day("2026-10-01"),
+                                  points: [point("2026-10-01", 100), point("2026-12-14", 86), point("2026-12-28", 86)], now: now, calendar: melbourne)
+        #expect(p.trendPerWeek == 0)
+        #expect(p.pace == .notMoving)
+    }
+
+    @Test func notEnoughDataFromOneReading() {
+        let p = GoalMath.progress(startValue: nil, targetValue: 10, targetDate: nil, startedAt: day("2026-12-20"),
+                                  points: [point("2026-12-27", 18.5)], now: now, calendar: melbourne)
+        #expect(p.start == 18.5)
+        #expect(p.current == 18.5)
+        #expect(p.trendPerWeek == nil)
+        #expect(p.pace == .notEnoughData)
+    }
+
+    @Test func noData() {
+        let p = GoalMath.progress(startValue: nil, targetValue: 10, targetDate: nil, startedAt: now, points: [], now: now, calendar: melbourne)
+        #expect(p.current == nil)
+        #expect(p.percent == nil)
+        #expect(p.pace == .noData)
+    }
+
+    @Test func startsFromTheReadingWhenTheGoalWasSet() {
+        let p = GoalMath.progress(startValue: nil, targetValue: 80, targetDate: nil, startedAt: day("2026-12-12"),
+                                  points: [point("2026-12-01", 90), point("2026-12-10", 88), point("2026-12-20", 86)], now: now, calendar: melbourne)
+        #expect(p.start == 88)
+    }
+
+    @Test func reachingAnIncreaseTarget() {
+        let p = GoalMath.progress(startValue: 92.5, targetValue: 100, targetDate: "2027-06-30", startedAt: day("2026-12-01"),
+                                  points: [point("2026-12-01", 92.5), point("2026-12-28", 101.3)], now: now, calendar: melbourne)
+        #expect(p.reached)
+        #expect(p.percent == 100)
+        #expect(p.pace == .reached)
+    }
+
+    @Test func roundsToOneDecimal() {
+        let p = GoalMath.progress(startValue: 92.5, targetValue: 100, targetDate: nil, startedAt: day("2026-12-01"),
+                                  points: [GoalPoint(date: day("2026-12-28"), value: GoalMath.estimatedOneRepMax(weight: 85, reps: 5))],
+                                  now: now, calendar: melbourne)
+        #expect(p.current == 99.2)
+        #expect(p.percent == 89)
+    }
+
+    @Test func aReachedGoalShowsAsAchieved() {
+        let goal = Goal(metric: "weight_kg", startValue: 84, targetValue: 80)
+        let reached = GoalMath.progress(startValue: 84, targetValue: 80, targetDate: nil, startedAt: day("2026-12-01"),
+                                        points: [point("2026-12-27", 79.8)], now: now, calendar: melbourne)
+        #expect(GoalMath.shownStatus(goal, reached) == .achieved)
+        var dropped = goal; dropped.status = .dropped
+        #expect(GoalMath.shownStatus(dropped, reached) == .dropped)
+    }
+}
+
+@Suite("Apple Health import")
+struct HealthImportTests {
+    @Test func samplesBecomeMeasurementsKeyedOnTheirId() {
+        let id1 = UUID(), id2 = UUID()
+        let readings = [
+            HealthReading(sampleId: id1, kind: .bodyMass, value: 84.237, date: day("2026-12-27")),
+            HealthReading(sampleId: id2, kind: .bodyFatFraction, value: 0.185, date: day("2026-12-27")),
+            HealthReading(sampleId: id1, kind: .bodyMass, value: 84.237, date: day("2026-12-27")), // same sample twice
+        ]
+        let rows = HealthImport.rows(readings, userId: me)
+        #expect(rows.count == 2)
+        #expect(rows[0].kind == "weight_kg" && rows[0].value == 84.24 && rows[0].source == "apple_health")
+        #expect(rows[0].sourceSampleId == id1.uuidString)
+        #expect(rows[1].kind == "body_fat_pct" && rows[1].value == 18.5)
+        #expect(rows.allSatisfy { $0.userId == me })
+    }
+
+    @Test func implausibleReadingsAreSkipped() {
+        let rows = HealthImport.rows([
+            HealthReading(sampleId: UUID(), kind: .bodyMass, value: 0, date: Date()),
+            HealthReading(sampleId: UUID(), kind: .bodyFatFraction, value: 0.9, date: Date()),
+        ], userId: me)
+        #expect(rows.isEmpty)
+    }
+}

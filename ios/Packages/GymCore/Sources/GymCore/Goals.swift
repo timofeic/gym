@@ -1,0 +1,416 @@
+import Foundation
+
+// Goals, body measurements and progress. The connector has the same rules in
+// gym-app/lib/mcp/logic.ts (goalProgress and friends): keep the two in step,
+// so the app and Claude show the same numbers.
+
+public enum GoalStatus: String, Codable, Sendable, CaseIterable {
+    case active, achieved, dropped
+}
+
+public struct Goal: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID
+    /// A body measurement kind (weight_kg, body_fat_pct, ...), exercise_1rm or workouts_per_week.
+    public var metric: String
+    public var exerciseId: UUID?
+    public var startValue: Double?
+    public var targetValue: Double
+    /// YYYY-MM-DD, a day in the person's own time zone.
+    public var targetDate: String?
+    public var status: GoalStatus
+    public var note: String?
+    public var startedAt: Date
+    public var achievedAt: Date?
+
+    public init(id: UUID = UUID(), metric: String, exerciseId: UUID? = nil, startValue: Double? = nil, targetValue: Double,
+                targetDate: String? = nil, status: GoalStatus = .active, note: String? = nil,
+                startedAt: Date = Date(), achievedAt: Date? = nil) {
+        self.id = id; self.metric = metric; self.exerciseId = exerciseId; self.startValue = startValue
+        self.targetValue = targetValue; self.targetDate = targetDate; self.status = status; self.note = note
+        self.startedAt = startedAt; self.achievedAt = achievedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, metric, status, note
+        case exerciseId = "exercise_id", startValue = "start_value", targetValue = "target_value"
+        case targetDate = "target_date", startedAt = "started_at", achievedAt = "achieved_at"
+    }
+}
+
+public struct BodyMeasurement: Codable, Identifiable, Hashable, Sendable {
+    public var id: UUID
+    public var kind: String
+    public var value: Double
+    public var measuredAt: Date
+    public var source: String
+    public var sourceSampleId: String?
+    public var note: String?
+
+    public init(id: UUID = UUID(), kind: String, value: Double, measuredAt: Date, source: String = "manual",
+                sourceSampleId: String? = nil, note: String? = nil) {
+        self.id = id; self.kind = kind; self.value = value; self.measuredAt = measuredAt
+        self.source = source; self.sourceSampleId = sourceSampleId; self.note = note
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, value, source, note
+        case measuredAt = "measured_at", sourceSampleId = "source_sample_id"
+    }
+
+    public var sourceName: String { source == "apple_health" ? "Apple Health" : "Logged by hand" }
+}
+
+public enum Metric {
+    public static let weight = "weight_kg"
+    public static let bodyFat = "body_fat_pct"
+    public static let waist = "waist_cm"
+    public static let oneRepMax = "exercise_1rm"
+    public static let workoutsPerWeek = "workouts_per_week"
+
+    public static func label(_ metric: String, exerciseName: String? = nil) -> String {
+        switch metric {
+        case weight: return "Body weight"
+        case bodyFat: return "Body fat"
+        case waist: return "Waist"
+        case oneRepMax: return "\(exerciseName ?? "Exercise") 1RM (estimated)"
+        case workoutsPerWeek: return "Workouts per week"
+        default:
+            let words = metric.replacingOccurrences(of: "_", with: " ")
+            return words.prefix(1).uppercased() + words.dropFirst()
+        }
+    }
+
+    public static func unit(_ metric: String) -> String {
+        if metric == weight || metric == oneRepMax || metric.hasSuffix("_kg") { return "kg" }
+        if metric == bodyFat || metric.hasSuffix("_pct") { return "%" }
+        if metric.hasSuffix("_cm") { return "cm" }
+        return ""
+    }
+
+    /// "84.2 kg", "18.5%", "3 workouts".
+    public static func format(_ value: Double, _ metric: String) -> String {
+        let v = GoalMath.round1(value)
+        let text = v.formatted(.number.precision(.fractionLength(0...1)).grouping(.never))
+        let u = unit(metric)
+        if u == "%" { return "\(text)%" }
+        if metric == workoutsPerWeek { return "\(text) workout\(v == 1 ? "" : "s")" }
+        return u.isEmpty ? text : "\(text) \(u)"
+    }
+
+    static let ranges: [String: (lo: Double, hi: Double, label: String, unit: String)] = [
+        weight: (20, 400, "weight", "kg"),
+        bodyFat: (2, 75, "body fat", "%"),
+        waist: (30, 250, "waist", "cm"),
+    ]
+
+    public static func isPlausible(_ kind: String, _ value: Double) -> Bool {
+        guard value.isFinite else { return false }
+        if let r = ranges[kind] { return value >= r.lo && value <= r.hi }
+        return value > 0 && value < 10000
+    }
+
+    /// Problems in plain words; empty means fine. Same limits as set_goal.
+    public static func targetProblems(_ metric: String, _ target: Double) -> [String] {
+        guard target.isFinite else { return ["The target must be a number"] }
+        switch metric {
+        case oneRepMax: return target > 0 && target <= 1000 ? [] : ["A 1RM target must be between 1 and 1000 kg"]
+        case workoutsPerWeek: return target >= 1 && target <= 14 ? [] : ["Workouts per week must be between 1 and 14"]
+        default:
+            if let r = ranges[metric] {
+                return target >= r.lo && target <= r.hi ? [] : ["Target \(r.label) must be between \(r.lo.formatted()) and \(r.hi.formatted()) \(r.unit)"]
+            }
+            return target > 0 && target < 10000 ? [] : ["The target must be more than 0"]
+        }
+    }
+}
+
+public struct GoalPoint: Hashable, Sendable, Identifiable {
+    public var date: Date
+    public var value: Double
+    public var id: Date { date }
+    public init(date: Date, value: Double) { self.date = date; self.value = value }
+}
+
+public enum Pace: String, Sendable {
+    case reached, onPace = "on_pace", behind, notMoving = "not_moving", notEnoughData = "not_enough_data", noData = "no_data"
+}
+
+public struct GoalProgress: Hashable, Sendable {
+    public var start: Double?
+    public var current: Double?
+    public var target: Double
+    public var percent: Int?
+    public var reached: Bool
+    /// Change per week over the last 4 weeks; nil without two readings at least 2 days apart.
+    public var trendPerWeek: Double?
+    public var pace: Pace
+    /// When the trend reaches the target (YYYY-MM-DD), if it's heading there.
+    public var projectedDate: String?
+    /// Change per week still needed to make the target date.
+    public var neededPerWeek: Double?
+    public var points: [GoalPoint]
+}
+
+public enum GoalMath {
+    static let day: TimeInterval = 86_400
+    public static let trendDays = 28.0
+    static let minTrendSpanDays = 2.0
+    static let maxProjectionDays = 3650.0
+
+    /// Epley: weight × (1 + reps / 30). A single is just the weight lifted.
+    public static func estimatedOneRepMax(weight: Double, reps: Int) -> Double {
+        reps <= 1 ? weight : weight * (1 + Double(reps) / 30)
+    }
+
+    /// Rounds half away from zero, like the connector.
+    public static func round1(_ x: Double) -> Double { (x * 10).rounded() / 10 + 0 }
+    static func round2(_ x: Double) -> Double { (x * 100).rounded() / 100 + 0 }
+
+    /// The exercise and every version of it: a built-in and the person's
+    /// edited copy log under different ids. `visible` is the person's library.
+    public static func exerciseFamily(_ id: UUID, in visible: [Exercise]) -> [UUID] {
+        let root = visible.first { $0.id == id }?.parentExerciseId ?? id
+        var ids = [root]
+        for e in visible where e.parentExerciseId == root && !ids.contains(e.id) { ids.append(e.id) }
+        if !ids.contains(id) { ids.append(id) }
+        return ids
+    }
+
+    /// Best estimated 1RM per local day, oldest first, dated at that day's best set.
+    public static func oneRepMaxSeries(_ workouts: [Workout], exerciseIds: Set<UUID>, calendar cal: Calendar) -> [GoalPoint] {
+        var best: [Date: GoalPoint] = [:]
+        for w in workouts {
+            for e in w.entries where exerciseIds.contains(e.exerciseId) && e.weight > 0 && e.reps >= 1 {
+                let key = cal.startOfDay(for: w.date)
+                let value = estimatedOneRepMax(weight: e.weight, reps: e.reps)
+                if best[key].map({ value > $0.value }) ?? true { best[key] = GoalPoint(date: w.date, value: value) }
+            }
+        }
+        return best.values.sorted { $0.date < $1.date }
+    }
+
+    /// Workouts per Sunday-start week, from the week of the first workout to
+    /// last week (zeros included), then a final point at `now` counting the last 7 days.
+    public static func workoutsPerWeekSeries(_ dates: [Date], now: Date, calendar cal: Calendar) -> [GoalPoint] {
+        let times = dates.filter { $0 <= now }.sorted()
+        guard let first = times.first else { return [] }
+        let recent = times.filter { $0 > now.addingTimeInterval(-7 * day) }.count
+        let thisWeek = Stats.weekInterval(containing: now, calendar: cal).start
+        var week = Stats.weekInterval(containing: first, calendar: cal).start
+        var points: [GoalPoint] = []
+        while week < thisWeek {
+            let next = cal.date(byAdding: .day, value: 7, to: week)!
+            points.append(GoalPoint(date: week, value: Double(times.filter { $0 >= week && $0 < next }.count)))
+            week = next
+        }
+        points.append(GoalPoint(date: now, value: Double(recent)))
+        return points
+    }
+
+    /// The local day as YYYY-MM-DD.
+    public static func isoDate(_ date: Date, calendar cal: Calendar) -> String {
+        let c = cal.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!)
+    }
+
+    /// Midnight at the start of a YYYY-MM-DD day in the calendar's time zone.
+    public static func date(fromISO iso: String, calendar cal: Calendar) -> Date? {
+        let p = iso.split(separator: "-").compactMap { Int($0) }
+        guard p.count == 3 else { return nil }
+        return cal.date(from: DateComponents(year: p[0], month: p[1], day: p[2]))
+    }
+
+    static func slopePerDay(_ points: [GoalPoint]) -> Double {
+        let xs = points.map { $0.date.timeIntervalSince1970 / day }
+        let ys = points.map(\.value)
+        let mx = xs.reduce(0, +) / Double(xs.count), my = ys.reduce(0, +) / Double(ys.count)
+        var num = 0.0, den = 0.0
+        for i in xs.indices {
+            num += (xs[i] - mx) * (ys[i] - my)
+            den += (xs[i] - mx) * (xs[i] - mx)
+        }
+        return den == 0 ? 0 : num / den
+    }
+
+    /// Where a goal stands. The start is the one given, else the reading at the
+    /// time the goal was set (or the first one after). The trend is the
+    /// least-squares slope over the last 4 weeks. On pace means the trend
+    /// reaches the target by the end of its date.
+    public static func progress(startValue: Double?, targetValue target: Double, targetDate: String?, startedAt: Date,
+                                points input: [GoalPoint], now: Date, calendar cal: Calendar) -> GoalProgress {
+        let points = input.sorted { $0.date < $1.date }
+        guard let last = points.last else {
+            return GoalProgress(start: startValue.map(round1), current: nil, target: target, percent: nil, reached: false,
+                                trendPerWeek: nil, pace: .noData, projectedDate: nil, neededPerWeek: nil, points: [])
+        }
+        let start = startValue ?? (points.last { $0.date <= startedAt } ?? points[0]).value
+        let current = last.value
+        let up = target >= start
+        let reached = up ? current >= target : current <= target
+        let percent = target == start
+            ? (reached ? 100 : 0)
+            : max(0, min(100, Int(((current - start) / (target - start) * 100).rounded())))
+
+        let recent = points.filter { $0.date >= now.addingTimeInterval(-trendDays * day) }
+        let span = recent.count >= 2 ? recent.last!.date.timeIntervalSince(recent.first!.date) / day : 0
+        let slope: Double? = recent.count >= 2 && span >= minTrendSpanDays ? slopePerDay(recent) : nil
+
+        var neededPerWeek: Double?
+        var targetEnd: Date?
+        if let targetDate, let startOfDay = date(fromISO: targetDate, calendar: cal) {
+            targetEnd = cal.date(byAdding: .day, value: 1, to: startOfDay)
+            let daysLeft = targetEnd!.timeIntervalSince(now) / day
+            if !reached && daysLeft > 0 { neededPerWeek = round2((target - current) / daysLeft * 7) }
+        }
+
+        var pace: Pace
+        var projected: String?
+        if reached {
+            pace = .reached
+        } else if let slope {
+            let toGo = target - current
+            let days = slope == 0 || toGo * slope <= 0 ? Double.infinity : toGo / slope
+            if days > maxProjectionDays {
+                pace = .notMoving
+            } else {
+                let when = now.addingTimeInterval(days * day)
+                projected = isoDate(when, calendar: cal)
+                pace = targetEnd.map { when <= $0 ? .onPace : .behind } ?? .onPace
+            }
+        } else {
+            pace = .notEnoughData
+        }
+
+        return GoalProgress(start: round1(start), current: round1(current), target: target, percent: percent, reached: reached,
+                            trendPerWeek: slope.map { round2($0 * 7) }, pace: pace, projectedDate: projected,
+                            neededPerWeek: neededPerWeek, points: points)
+    }
+
+    /// The metric's history for a goal, oldest first.
+    public static func series(for goal: Goal, measurements: [BodyMeasurement], workouts: [Workout],
+                              exercises: [Exercise], now: Date, calendar cal: Calendar) -> [GoalPoint] {
+        switch goal.metric {
+        case Metric.oneRepMax:
+            guard let id = goal.exerciseId else { return [] }
+            return oneRepMaxSeries(workouts, exerciseIds: Set(exerciseFamily(id, in: exercises)), calendar: cal)
+        case Metric.workoutsPerWeek:
+            let since = now.addingTimeInterval(-26 * 7 * day)
+            return workoutsPerWeekSeries(workouts.map(\.date).filter { $0 >= since }, now: now, calendar: cal)
+        default:
+            return measurements.filter { $0.kind == goal.metric }
+                .map { GoalPoint(date: $0.measuredAt, value: $0.value) }
+                .sorted { $0.date < $1.date }
+        }
+    }
+
+    public static func progress(for goal: Goal, measurements: [BodyMeasurement], workouts: [Workout],
+                                exercises: [Exercise], now: Date, calendar cal: Calendar) -> GoalProgress {
+        progress(startValue: goal.startValue, targetValue: goal.targetValue, targetDate: goal.targetDate, startedAt: goal.startedAt,
+                 points: series(for: goal, measurements: measurements, workouts: workouts, exercises: exercises, now: now, calendar: cal),
+                 now: now, calendar: cal)
+    }
+
+    /// A goal whose target is reached shows as achieved, even before it's marked.
+    public static func shownStatus(_ goal: Goal, _ progress: GoalProgress) -> GoalStatus {
+        goal.status == .active && progress.reached ? .achieved : goal.status
+    }
+
+    /// An active goal already set for this metric (and exercise).
+    public static func clash(metric: String, exerciseId: UUID?, in goals: [Goal], ignoring: UUID? = nil) -> Goal? {
+        goals.first { $0.status == .active && $0.metric == metric && $0.exerciseId == exerciseId && $0.id != ignoring }
+    }
+
+    /// The person's exercise names for the goal's exercise (their copy if they have one).
+    public static func exerciseName(for goal: Goal, in visible: [Exercise]) -> String? {
+        guard let id = goal.exerciseId else { return nil }
+        let family = Set(exerciseFamily(id, in: visible))
+        return visible.first { family.contains($0.id) }?.name
+    }
+
+    /// One line on pace, for the Goals screen.
+    public static func paceText(_ p: GoalProgress, metric: String, targetDate: String?, status: GoalStatus) -> String {
+        let unit = Metric.unit(metric)
+        func perWeek(_ v: Double) -> String {
+            let n = abs(v).formatted(.number.precision(.fractionLength(0...2)))
+            return "\(n)\(unit == "%" ? " points" : unit.isEmpty ? "" : " \(unit)") a week"
+        }
+        switch p.pace {
+        case .reached: return status == .achieved ? "Achieved" : "Target reached"
+        case .onPace:
+            if let targetDate, let projected = p.projectedDate { return "On pace for \(targetDate) · projected \(projected)" }
+            return "Projected \(p.projectedDate ?? "")"
+        case .behind:
+            let needed = p.neededPerWeek.map { " · needs \(perWeek($0))" } ?? ""
+            return "Behind · projected \(p.projectedDate ?? "")\(needed)"
+        case .notMoving:
+            let needed = p.neededPerWeek.map { " · needs \(perWeek($0))" } ?? ""
+            return "Not heading towards the target\(needed)"
+        case .notEnoughData:
+            let needed = p.neededPerWeek.map { " · needs \(perWeek($0))" } ?? ""
+            return "Not enough readings for a trend yet\(needed)"
+        case .noData:
+            return metric == Metric.oneRepMax ? "Log this exercise to see progress"
+                : metric == Metric.workoutsPerWeek ? "Log a workout to see progress"
+                : "No readings yet: log one through Claude or import from Apple Health"
+        }
+    }
+
+    public static func trendText(_ p: GoalProgress, metric: String) -> String? {
+        guard let t = p.trendPerWeek else { return nil }
+        if t == 0 { return "Flat over 4 weeks" }
+        let unit = Metric.unit(metric)
+        let n = abs(t).formatted(.number.precision(.fractionLength(0...2)))
+        return "\(t > 0 ? "Up" : "Down") \(n)\(unit == "%" ? " points" : unit.isEmpty ? "" : " \(unit)") a week over 4 weeks"
+    }
+}
+
+// MARK: Apple Health
+
+/// One sample read from HealthKit, before it becomes a measurement.
+public struct HealthReading: Hashable, Sendable {
+    public enum Kind: Sendable { case bodyMass, bodyFatFraction }
+    public var sampleId: UUID
+    public var kind: Kind
+    /// Kilograms for body mass; a fraction (0.185) for body fat, as HealthKit stores it.
+    public var value: Double
+    public var date: Date
+    public init(sampleId: UUID, kind: Kind, value: Double, date: Date) {
+        self.sampleId = sampleId; self.kind = kind; self.value = value; self.date = date
+    }
+}
+
+/// A row for body_measurements, ready to upsert.
+public struct NewMeasurement: Encodable, Hashable, Sendable {
+    public var userId: UUID
+    public var kind: String
+    public var value: Double
+    public var measuredAt: Date
+    public var source: String
+    public var sourceSampleId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, value, source
+        case userId = "user_id", measuredAt = "measured_at", sourceSampleId = "source_sample_id"
+    }
+}
+
+public enum HealthImport {
+    public static let source = "apple_health"
+
+    /// Measurements keyed on the HealthKit sample id, so importing again adds
+    /// nothing. Body fat becomes a percentage. Implausible readings are skipped.
+    public static func rows(_ readings: [HealthReading], userId: UUID) -> [NewMeasurement] {
+        var seen = Set<UUID>()
+        var rows: [NewMeasurement] = []
+        for r in readings where seen.insert(r.sampleId).inserted {
+            let (kind, value): (String, Double) = switch r.kind {
+            case .bodyMass: (Metric.weight, GoalMath.round2(r.value))
+            case .bodyFatFraction: (Metric.bodyFat, GoalMath.round2(r.value * 100))
+            }
+            guard Metric.isPlausible(kind, value) else { continue }
+            rows.append(NewMeasurement(userId: userId, kind: kind, value: value, measuredAt: r.date,
+                                       source: source, sourceSampleId: r.sampleId.uuidString))
+        }
+        return rows
+    }
+}
