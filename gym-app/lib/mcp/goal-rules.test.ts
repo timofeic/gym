@@ -152,8 +152,8 @@ describe('list_goals', () => {
     f.goals.push(goalRow({ id: 'a', metric: 'weight_kg', start_value: 84.2, target_value: 80, status: 'active' }))
     f.goals.push(goalRow({ id: 'b', metric: 'body_fat_pct', start_value: null, target_value: 15, status: 'achieved' }))
     const r = await tools.listGoals()
-    expect(r.text).toMatch(/Body weight: 80 kg.*start 84\.2 kg.*active/)
-    expect(r.text).toMatch(/Body fat: 15%.*no start yet.*achieved/)
+    expect(r.text).toMatch(/Body weight: target 80 kg.*start 84\.2 kg.*active/)
+    expect(r.text).toMatch(/Body fat: target 15%.*no start yet.*achieved/)
   })
 })
 
@@ -230,8 +230,8 @@ describe('goal lines show the derived start', () => {
     f.goals.push(goalRow({ id: 'w', metric: 'weight_kg', start_value: null, target_value: 80, started_at: '2026-12-27T00:00:00Z' }))
     const tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
     const list = (await tools.listGoals()).text
-    expect(list).toMatch(/Body weight: 80 kg, start 83\.9 kg/)
-    expect(list).toMatch(/Body fat: 15%, no start yet/)
+    expect(list).toMatch(/Body weight: target 80 kg, start 83\.9 kg/)
+    expect(list).toMatch(/Body fat: target 15%, no start yet/)
     expect((await tools.updateGoal({ goalId: 'w', target: 78 })).text).toContain('start 83.9 kg')
     f.goals.length = 0
     expect((await tools.setGoal({ metric: 'weight_kg', target: 80 })).text).toContain('start 83.9 kg')
@@ -364,3 +364,38 @@ describe('correcting body measurements', () => {
     expect((await tools.updateMeasurement({ measurementId: M1, date: '2027-01-30' })).isError).toBe(true)
   })
 })
+
+describe('goal wording and start ranges', () => {
+  let tools: GymTools
+  beforeEach(() => {
+    const f = fakeRepo([{ id: BENCH, name: 'Bench Press', is_default: true, user_id: null, parent_exercise_id: null }])
+    tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
+  })
+
+  it('puts the id in brackets so no sentence starts in lower case', async () => {
+    const r = await tools.setGoal({ metric: 'weight_kg', target: 80 })
+    expect(r.text).toMatch(/active \(id [0-9a-f-]+\)\./)
+    expect(r.text).not.toMatch(/\. id /)
+    const clash = await tools.setGoal({ metric: 'weight_kg', target: 78 })
+    expect(clash.isError).toBe(true)
+    expect(clash.text).toMatch(/already an active goal for body weight: target 80 kg/)
+    expect(clash.text).toMatch(/\(id [0-9a-f-]+\)\. Use update_goal/)
+    const p = await tools.goalProgress()
+    expect(p.text).not.toMatch(/\. id /)
+  })
+
+  it('applies the metric range to a start value', async () => {
+    const lift = await tools.setGoal({ exercise: 'bench press', target: 100, start: 600 })
+    expect(lift.isError).toBe(true)
+    expect(lift.text).toContain('between 1 and 500 kg')
+    const fat = await tools.setGoal({ metric: 'body_fat_pct', target: 15, start: 80 })
+    expect(fat.isError).toBe(true)
+    expect(fat.text).toContain('between 2 and 75%')
+    const w = (await tools.setGoal({ metric: 'weight_kg', target: 80 })).data!.goal as { id: string }
+    const bad = await tools.updateGoal({ goalId: w.id, start: 5 })
+    expect(bad.isError).toBe(true)
+    expect(bad.text).toContain('between 20 and 400 kg')
+    expect((await tools.updateGoal({ goalId: w.id, start: 90 })).isError).toBeFalsy()
+  })
+})
+

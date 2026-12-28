@@ -219,10 +219,25 @@ struct GoalDetailView: View {
                 if shown.isEmpty {
                     Text("Nothing to chart yet.").foregroundStyle(.secondary)
                 } else {
+                    let unit = GoalMath.axisUnit(shown)
+                    let label = Metric.label(goal.metric)
                     Chart {
                         ForEach(shown) { pt in
-                            LineMark(x: .value("Date", pt.date), y: .value(Metric.label(goal.metric), pt.value))
-                            PointMark(x: .value("Date", pt.date), y: .value(Metric.label(goal.metric), pt.value))
+                            LineMark(x: .value("Date", pt.date), y: .value(label, pt.value))
+                                .accessibilityHidden(true)
+                            PointMark(x: .value("Date", pt.date), y: .value(label, pt.value))
+                                .accessibilityLabel(pointLabel(pt, unit))
+                                .accessibilityValue(Metric.format(pt.value, goal.metric))
+                        }
+                        if let start = p.start {
+                            // The goal's own start, so earlier readings on the chart read as before it.
+                            RuleMark(y: .value("Start", start))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                                .foregroundStyle(.secondary)
+                                .annotation(position: .bottom, alignment: .leading) {
+                                    Text("Start \(Metric.format(start, goal.metric))").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                .accessibilityHidden(true)
                         }
                         RuleMark(y: .value("Target", goal.targetValue))
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
@@ -231,11 +246,12 @@ struct GoalDetailView: View {
                                 Text("Target \(Metric.format(goal.targetValue, goal.metric))").font(.caption2).foregroundStyle(.green)
                             }
                     }
-                    .chartYScale(domain: yDomain(shown, target: goal.targetValue))
+                    .chartYScale(domain: yDomain(shown, target: goal.targetValue, start: p.start))
                     .chartXScale(range: .plotDimension(startPadding: 12, endPadding: 24))
+                    .chartXAxis { xAxisMarks(unit) }
                     .padding(.horizontal, 4)
                     .frame(height: 220)
-                    .accessibilityLabel(GoalMath.chartDescription(shown, metric: goal.metric, label: model.label(for: goal)))
+                    .accessibilityLabel(GoalMath.chartDescription(shown, metric: goal.metric, label: model.label(for: goal), start: p.start))
                     .accessibilityIdentifier("goalChart")
                 }
                 if goal.status != .dropped, let trend = GoalMath.trendText(p, metric: goal.metric) { Text(trend).font(.subheadline) }
@@ -284,11 +300,14 @@ struct GoalDetailView: View {
         let from = min(goal.startedAt, Date()).addingTimeInterval(-GoalMath.trendDays * 86_400)
         let points = p.points.filter { $0.date >= from }
         let isMeasurement = goal.metric != Metric.oneRepMax && goal.metric != Metric.workoutsPerWeek
-        return Array((isMeasurement ? GoalMath.chartPoints(points, startedAt: goal.startedAt, calendar: model.calendar) : points).suffix(200))
+        // Newest 200, but never without the start reading, so a goal older than 200 days still shows where it began.
+        return isMeasurement
+            ? GoalMath.chartPoints(points, startedAt: goal.startedAt, calendar: model.calendar)
+            : GoalMath.trimmed(points, to: 200, keepingFrom: goal.startedAt)
     }
 
-    private func yDomain(_ points: [GoalPoint], target: Double) -> ClosedRange<Double> {
-        let values = points.map(\.value) + [target]
+    private func yDomain(_ points: [GoalPoint], target: Double, start: Double? = nil) -> ClosedRange<Double> {
+        let values = points.map(\.value) + [target] + (start.map { [$0] } ?? [])
         let lo = values.min()!, hi = values.max()!
         let pad = max((hi - lo) * 0.1, 1)
         return (lo - pad)...(hi + pad)
@@ -307,6 +326,21 @@ struct GoalDetailView: View {
     }
 }
 
+/// X axis for the goal and history charts: dates, or hours when everything is on one day. Never seconds.
+@AxisContentBuilder
+private func xAxisMarks(_ unit: GoalMath.AxisUnit) -> some AxisContent {
+    AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+        AxisGridLine()
+        AxisTick()
+        AxisValueLabel(format: unit == .hours ? Date.FormatStyle().hour().minute() : Date.FormatStyle().day().month(.abbreviated))
+    }
+}
+
+/// What VoiceOver says for one plotted reading: its date, or its date and time when readings share a day.
+private func pointLabel(_ pt: GoalPoint, _ unit: GoalMath.AxisUnit) -> String {
+    pt.date.formatted(date: .abbreviated, time: unit == .hours ? .shortened : .omitted)
+}
+
 struct MeasurementHistoryView: View {
     @Environment(AppModel.self) private var model
     let kind: String
@@ -314,15 +348,20 @@ struct MeasurementHistoryView: View {
 
     var body: some View {
         let rows = model.measurements.filter { $0.kind == kind }
-        let plotted = GoalMath.chartPoints(rows.map { GoalPoint(date: $0.measuredAt, value: $0.value) }, calendar: model.calendar)
+        let plotted = GoalMath.chartPoints(rows.map { GoalPoint(date: $0.measuredAt, value: $0.value, sourceId: $0.id.uuidString) }, calendar: model.calendar)
         List {
             if plotted.count > 1 {
+                let unit = GoalMath.axisUnit(plotted)
                 Chart(plotted) { pt in
                     LineMark(x: .value("Date", pt.date), y: .value(Metric.label(kind), pt.value))
+                        .accessibilityHidden(true)
                     PointMark(x: .value("Date", pt.date), y: .value(Metric.label(kind), pt.value))
+                        .accessibilityLabel(pointLabel(pt, unit))
+                        .accessibilityValue(Metric.format(pt.value, kind))
                 }
                 .chartYScale(domain: .automatic(includesZero: false))
                 .chartXScale(range: .plotDimension(startPadding: 12, endPadding: 24))
+                .chartXAxis { xAxisMarks(unit) }
                 .padding(.horizontal, 4)
                 .frame(height: 200)
                 .accessibilityLabel(GoalMath.chartDescription(plotted, metric: kind, label: Metric.label(kind)))
@@ -431,7 +470,7 @@ struct GoalEditor: View {
                     if editingGoal != nil {
                         HStack {
                             TextField("Start", text: $start).keyboardType(.decimalPad).accessibilityIdentifier("goalStartField")
-                            Text("start").foregroundStyle(.secondary)
+                            Text(metric == Metric.workoutsPerWeek ? "" : Metric.unit(metric)).foregroundStyle(.secondary)
                         }
                     } else if let current = currentValue {
                         Text("Starts from now: \(Metric.format(current, metric))").font(.footnote).foregroundStyle(.secondary)
@@ -495,7 +534,8 @@ struct GoalEditor: View {
             g.targetDate = targetDate
             g.note = trimmedNote.isEmpty ? nil : trimmedNote
             if !start.trimmingCharacters(in: .whitespaces).isEmpty {
-                guard let s = number(start), s >= 0 else { problem = "Start must be a number."; return }
+                guard let s = number(start) else { problem = "Start must be a number."; return }
+                if let first = Metric.startProblems(metric, s).first { problem = first; return }
                 g.startValue = s
             }
             if await model.changeGoals({ try await model.store.updateGoal(g) }) { dismiss() }

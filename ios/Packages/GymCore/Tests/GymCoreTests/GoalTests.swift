@@ -70,11 +70,20 @@ struct MetricTests {
     @Test func targetsMustBeBelievable() {
         #expect(Metric.targetProblems("weight_kg", 80).isEmpty)
         #expect(Metric.targetProblems("weight_kg", 8000) == ["Target weight must be between 20 and 400 kg"])
-        #expect(Metric.targetProblems("body_fat_pct", 0.1) == ["Target body fat must be between 2 and 75 %"])
-        #expect(Metric.targetProblems("exercise_1rm", 0) == ["A 1RM target must be between 1 and 500 kg"])
-        #expect(Metric.targetProblems("exercise_1rm", 1000) == ["A 1RM target must be between 1 and 500 kg"])
+        #expect(Metric.targetProblems("body_fat_pct", 0.1) == ["Target body fat must be between 2 and 75%"])
+        #expect(Metric.targetProblems("exercise_1rm", 0) == ["A 1RM target must be between 1 and 500 kg."])
+        #expect(Metric.targetProblems("exercise_1rm", 1000) == ["A 1RM target must be between 1 and 500 kg."])
         #expect(Metric.targetProblems("exercise_1rm", 500).isEmpty)
         #expect(Metric.targetProblems("workouts_per_week", 20) == ["Workouts per week must be between 1 and 14"])
+    }
+
+    @Test func startsFollowTheTargetRange() {
+        #expect(Metric.startProblems("weight_kg", 84.6).isEmpty)
+        #expect(Metric.startProblems("weight_kg", 5) == ["Start weight must be between 20 and 400 kg."])
+        #expect(Metric.startProblems("body_fat_pct", 80) == ["Start body fat must be between 2 and 75%."])
+        #expect(Metric.startProblems("exercise_1rm", 600) == ["A 1RM start must be between 1 and 500 kg."])
+        #expect(Metric.startProblems("exercise_1rm", 0) == ["A 1RM start must be between 1 and 500 kg."])
+        #expect(Metric.startProblems("workouts_per_week", 0).isEmpty)
     }
 
     @Test func oneActiveGoalPerMetric() {
@@ -277,12 +286,70 @@ struct GoalProgressTests {
         let few = GoalMath.chartPoints([b, a], startedAt: day("2026-12-27", 0), calendar: melbourne)
         #expect(few.map(\.value) == [83.9, 84.6])
         #expect(GoalMath.chartDescription(few, metric: "weight_kg", label: "Body weight") == "Body weight: 83.9 kg → 84.6 kg, 2 readings")
+        #expect(GoalMath.chartDescription(few, metric: "weight_kg", label: "Body weight", start: 83.9) == "Body weight: start 83.9 kg, now 84.6 kg, 2 readings")
         // A long history is one a day, but the goal's start day keeps its first reading.
         let many = (1...70).map { GoalPoint(date: day("2026-10-\(String(format: "%02d", min($0, 28)))", $0 % 24), value: 90 - Double($0) * 0.01) }
             + [a, b]
         let shown = GoalMath.chartPoints(many, startedAt: day("2026-12-27", 0), calendar: melbourne)
         #expect(shown.contains { $0.value == 83.9 } && shown.contains { $0.value == 84.6 })
         #expect(shown.map(\.date) == shown.map(\.date).sorted())
+    }
+
+    private func longHistory(days n: Int, from first: String) -> [GoalPoint] {
+        let start = day(first, 8)
+        return (0..<n).map { GoalPoint(date: melbourne.date(byAdding: .day, value: $0, to: start)!, value: 90 - Double($0) * 0.05) }
+    }
+
+    @Test func theStartReadingIsNotPlottedTwice() {
+        // One reading on the start day, so it is both the day's first and last.
+        let history = longHistory(days: 90, from: "2026-10-01")
+        let startedAt = history[40].date.addingTimeInterval(-3600)
+        let shown = GoalMath.chartPoints(history, startedAt: startedAt, calendar: melbourne)
+        #expect(shown.count == 90)
+        #expect(shown.filter { melbourne.isDate($0.date, inSameDayAs: history[40].date) }.count == 1)
+        #expect(Set(shown.map(\.id)).count == shown.count)
+        // Two on the start day: both show, neither twice.
+        var two = history
+        two.append(GoalPoint(date: history[40].date.addingTimeInterval(3 * 3600), value: 87.5))
+        let withTwo = GoalMath.chartPoints(two, startedAt: startedAt, calendar: melbourne)
+        #expect(withTwo.count == 91)
+        #expect(Set(withTwo.map(\.id)).count == withTwo.count)
+    }
+
+    @Test func readingsAtTheSameMomentHaveTheirOwnIdentity() {
+        let at = day("2026-12-27", 9)
+        let a = GoalPoint(date: at, value: 84.6, sourceId: "A"), b = GoalPoint(date: at, value: 84.6, sourceId: "B")
+        #expect(GoalMath.chartPoints([a, b], calendar: melbourne).map(\.id) == ["A", "B"])
+        // No measurement ids: still distinct.
+        let bare = GoalMath.chartPoints([GoalPoint(date: at, value: 84.6), GoalPoint(date: at, value: 84.6)], calendar: melbourne)
+        #expect(Set(bare.map(\.id)).count == 2)
+    }
+
+    @Test func aLongGoalKeepsItsStartWhenTheChartIsTrimmed() {
+        let history = longHistory(days: 320, from: "2026-02-01")
+        let startedAt = history[0].date.addingTimeInterval(-60)
+        let shown = GoalMath.chartPoints(history, startedAt: startedAt, calendar: melbourne)
+        #expect(shown.count == 200)
+        #expect(shown.first?.value == history[0].value)
+        #expect(shown.last?.value == history.last?.value)
+        #expect(shown.map(\.date) == shown.map(\.date).sorted())
+        let plain = GoalMath.trimmed(history, to: 200, keepingFrom: startedAt)
+        #expect(plain.count == 200 && plain.first?.value == history[0].value && plain.last?.value == history.last?.value)
+    }
+
+    @Test func readingsAtTheSameMomentPickTheSameLatestAsTheConnector() {
+        let at = day("2026-12-27", 9)
+        let lo = UUID(uuidString: "00000000-0000-4000-8000-0000000000A1")!, hi = UUID(uuidString: "00000000-0000-4000-8000-0000000000B2")!
+        let goal = Goal(metric: "weight_kg", targetValue: 80)
+        let rows = [BodyMeasurement(id: hi, kind: "weight_kg", value: 91, measuredAt: at), BodyMeasurement(id: lo, kind: "weight_kg", value: 90, measuredAt: at)]
+        let series = GoalMath.series(for: goal, measurements: rows, workouts: [], exercises: [], now: now, calendar: melbourne)
+        #expect(series.map(\.value) == [90, 91]) // by id, whatever order they arrived in: the latest is the highest id
+    }
+
+    @Test func axisLabelsAreHoursOnOneDayAndDatesOtherwise() {
+        let sameDay = [GoalPoint(date: day("2026-12-27", 7), value: 84), GoalPoint(date: day("2026-12-27", 21), value: 85)]
+        #expect(GoalMath.axisUnit(sameDay) == .hours)
+        #expect(GoalMath.axisUnit(sameDay + [GoalPoint(date: day("2026-12-30", 7), value: 84)]) == .days)
     }
 
     @Test func noReadingsHintAtAppleHealthOnlyForWeightAndBodyFat() {

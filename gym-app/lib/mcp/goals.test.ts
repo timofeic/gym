@@ -45,7 +45,7 @@ describe('measurement kinds', () => {
   it('checks values are believable', () => {
     expect(logic.measurementIssues('weight_kg', 84.2)).toEqual([])
     expect(logic.measurementIssues('weight_kg', 8420)).toEqual(['weight must be between 20 and 400 kg'])
-    expect(logic.measurementIssues('body_fat_pct', 0.185)).toEqual(['body fat must be between 2 and 75 %'])
+    expect(logic.measurementIssues('body_fat_pct', 0.185)).toEqual(['body fat must be between 2 and 75%'])
     expect(logic.measurementIssues('waist_cm', 90)).toEqual([])
     expect(logic.measurementIssues('resting_heart_rate', -1)).toEqual(['resting heart rate must be more than 0'])
   })

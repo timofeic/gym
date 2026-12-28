@@ -488,6 +488,26 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       expect(workouts[0].exercises.map(e => e.name).sort()).toEqual(['Barbell Row', 'Bench Press'])
     })
 
+    it('says "yesterday\'s workout", never "on Yesterday", and refuses future dates', async () => {
+      const first = await call(token, 'log_workout', { date: 'yesterday', entries: [{ exercise: 'bench', sets: 3, reps: 8, weight: 60 }] })
+      expect(first.isError).toBe(false)
+      expect(first.text).toMatch(/for yesterday \(/)
+      const more = await call(token, 'log_workout', { date: 'yesterday', entries: [{ exercise: 'barbell row', sets: 3, reps: 10, weight: 50 }] })
+      expect(more.text).toMatch(/^Added to yesterday's workout \(\d{4}-\d{2}-\d{2}\)/)
+      const on = await call(token, 'workouts_on_date', { date: 'yesterday' })
+      expect(on.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b/)
+      const none = await call(token, 'workouts_on_date', { date: '2020-01-01' })
+      expect(none.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b/)
+      const future = await call(token, 'log_workout', { date: '2999-01-01', entries: [{ exercise: 'bench', sets: 3, reps: 8, weight: 60 }] })
+      expect(future.isError).toBe(true)
+      expect(future.text).toMatch(/hasn't happened yet/)
+      const wid = more.data.workoutId as string
+      const moved = await call(token, 'change_workout_date', { workout_id: wid, date: 'today' })
+      expect(moved.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b/)
+      const del = await call(token, 'delete_workout', { workout_id: wid })
+      expect(del.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b|\b(Today|Yesterday)\b/)
+    })
+
     it('one more set of the same thing at the same weight adds a set', async () => {
       const r = await call(token, 'log_workout', { entries: [{ exercise: 'bench press', sets: 1, reps: 8, weight: 60 }] })
       expect(r.isError).toBe(false)
@@ -766,6 +786,25 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       const bf = (await call(token, 'measurements', { kind: 'body fat' })).data.measurements as { id: string }[]
       expect(bf.map(m => m.id)).not.toContain(id)
       expect((await call(token, 'update_measurement', { measurement_id: id, value: 20 })).isError).toBe(true)
+    })
+
+    it('readings at the same moment come back in id order, and the latest is the highest id', async () => {
+      const db = admin()
+      const at = '2026-12-20T00:00:00Z'
+      const lo = '00000000-0000-4000-8000-0000000000a1', hi = '00000000-0000-4000-8000-0000000000b2'
+      const rows = [
+        { id: hi, user_id: hana.id, kind: 'waist_cm', value: 91, measured_at: at, source: 'manual' },
+        { id: lo, user_id: hana.id, kind: 'waist_cm', value: 90, measured_at: at, source: 'manual' },
+      ]
+      expect((await db.from('body_measurements').insert(rows)).error).toBeNull()
+      const list = await call(token, 'measurements', { kind: 'waist' })
+      expect((list.data.measurements as { id: string }[]).map(m => m.id)).toEqual([lo, hi])
+      const g = await call(token, 'set_goal', { metric: 'waist_cm', target: 85 })
+      expect(g.isError).toBe(false)
+      const p = await call(token, 'goal_progress', { goal_id: g.data.goal.id })
+      expect(p.data.goals[0].current).toBe(91)
+      await call(token, 'delete_goal', { goal_id: g.data.goal.id })
+      await db.from('body_measurements').delete().in('id', [lo, hi])
     })
 
     it('resetting an edited exercise moves its goal to the built-in; deleting a custom exercise with a goal is refused', async () => {

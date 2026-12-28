@@ -215,7 +215,8 @@ struct GymStore: Sendable {
                 .is("deleted_at", value: nil)
                 .order("measured_at", ascending: false).order("id").range(from: from, to: to).execute().value
         }
-        return newestFirst.reversed()
+        // Oldest first; readings at the same moment by id, like the connector, so both pick the same latest.
+        return newestFirst.sorted { $0.measuredAt != $1.measuredAt ? $0.measuredAt < $1.measuredAt : $0.id.uuidString < $1.id.uuidString }
     }
 
     /// The earliest reading of a kind on or after `since`, asked of the server

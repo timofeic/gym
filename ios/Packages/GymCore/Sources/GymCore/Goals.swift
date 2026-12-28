@@ -109,17 +109,33 @@ public enum Metric {
         return value > 0 && value < 10000
     }
 
+    /// Problems with a goal's start value: the target's range for the metric, except a weekly count may start at 0.
+    public static func startProblems(_ metric: String, _ start: Double) -> [String] {
+        guard start.isFinite else { return ["The start must be a number."] }
+        switch metric {
+        case oneRepMax:
+            let maxKg = Limits.weight.upperBound
+            return start >= 1 && start <= maxKg ? [] : ["A 1RM start must be between 1 and \(maxKg.formatted()) kg."]
+        case workoutsPerWeek: return start >= 0 && start <= 14 ? [] : ["The start must be between 0 and 14 workouts."]
+        default:
+            if let r = ranges[metric] {
+                return start >= r.lo && start <= r.hi ? [] : ["Start \(r.label) must be between \(r.lo.formatted()) and \(r.hi.formatted())\(r.unit == "%" ? "%" : " \(r.unit)")."]
+            }
+            return start > 0 && start < 10000 ? [] : ["The start must be more than 0."]
+        }
+    }
+
     /// Problems in plain words; empty means fine. Same limits as set_goal.
     public static func targetProblems(_ metric: String, _ target: Double) -> [String] {
         guard target.isFinite else { return ["The target must be a number"] }
         switch metric {
         case oneRepMax:
             let maxKg = Limits.weight.upperBound
-            return target > 0 && target <= maxKg ? [] : ["A 1RM target must be between 1 and \(maxKg.formatted()) kg"]
+            return target > 0 && target <= maxKg ? [] : ["A 1RM target must be between 1 and \(maxKg.formatted()) kg."]
         case workoutsPerWeek: return target >= 1 && target <= 14 ? [] : ["Workouts per week must be between 1 and 14"]
         default:
             if let r = ranges[metric] {
-                return target >= r.lo && target <= r.hi ? [] : ["Target \(r.label) must be between \(r.lo.formatted()) and \(r.hi.formatted()) \(r.unit)"]
+                return target >= r.lo && target <= r.hi ? [] : ["Target \(r.label) must be between \(r.lo.formatted()) and \(r.hi.formatted())\(r.unit == "%" ? "%" : " \(r.unit)")"]
             }
             return target > 0 && target < 10000 ? [] : ["The target must be more than 0"]
         }
@@ -129,8 +145,11 @@ public enum Metric {
 public struct GoalPoint: Hashable, Sendable, Identifiable {
     public var date: Date
     public var value: Double
-    public var id: Date { date }
-    public init(date: Date, value: Double) { self.date = date; self.value = value }
+    /// The measurement's id where there is one, else made unique by `GoalMath.withUniqueIds`.
+    public var sourceId: String?
+    /// Unique per plotted point: two readings at the same moment must not share an identity in a chart.
+    public var id: String { sourceId ?? "d\(date.timeIntervalSinceReferenceDate)" }
+    public init(date: Date, value: Double, sourceId: String? = nil) { self.date = date; self.value = value; self.sourceId = sourceId }
 }
 
 public enum Pace: String, Sendable {
@@ -296,35 +315,78 @@ public enum GoalMath {
             let key = cal.startOfDay(for: p.date)
             if last[key].map({ p.date >= $0.date }) ?? true { last[key] = p }
         }
-        return last.map { GoalPoint(date: $0.key, value: $0.value.value) }.sorted { $0.date < $1.date }
+        return last.map { GoalPoint(date: $0.key, value: $0.value.value, sourceId: $0.value.sourceId) }.sorted { $0.date < $1.date }
     }
 
     /// What a measurement chart plots: every reading when there are few (so
     /// two on one day both show, and the first isn't hidden), else one a day
-    /// plus the start reading, the first on or after the goal was set.
+    /// plus the start reading, the first on or after the goal was set. At most
+    /// `maxPoints`, newest kept, but never without the start reading.
     public static func chartPoints(_ points: [GoalPoint], startedAt: Date? = nil, calendar cal: Calendar,
-                                   plotAllUpTo limit: Int = 60) -> [GoalPoint] {
+                                   plotAllUpTo limit: Int = 60, maxPoints: Int = 200) -> [GoalPoint] {
         let sorted = oldestFirst(points)
-        if sorted.count <= limit { return sorted }
-        var shown = daily(sorted, calendar: cal)
-        if let startedAt, let first = sorted.first(where: { $0.date >= startedAt }) {
-            // Both readings of the start day keep their own time, so the start isn't hidden by the day's last.
-            let dayStart = cal.startOfDay(for: first.date)
-            let thatDay = sorted.filter { cal.startOfDay(for: $0.date) == dayStart }
-            if thatDay.count > 1, let last = thatDay.last {
-                shown.removeAll { $0.date == dayStart }
-                shown += [first, last]
-                shown = oldestFirst(shown)
+        var shown = sorted
+        let firstIdx = startedAt.flatMap { at in sorted.firstIndex { $0.date >= at } }
+        var start = firstIdx.map { sorted[$0] }
+        if sorted.count > limit {
+            shown = daily(sorted, calendar: cal)
+            if let firstIdx {
+                // The start day keeps its own first reading as well as its last, so the start isn't hidden by the day's last.
+                let dayStart = cal.startOfDay(for: sorted[firstIdx].date)
+                let lastIdx = sorted.lastIndex { cal.startOfDay(for: $0.date) == dayStart }!
+                if lastIdx != firstIdx {
+                    shown.removeAll { $0.date == dayStart }
+                    shown += [sorted[firstIdx], sorted[lastIdx]]
+                    shown = oldestFirst(shown)
+                } else {
+                    start = shown.first { $0.date == dayStart } // the day's only reading that counts, dated at the day's start
+                }
             }
         }
-        return shown
+        return withUniqueIds(trim(shown, to: maxPoints, keeping: start))
     }
 
-    /// What a chart says to VoiceOver: start → current, and how many readings.
-    public static func chartDescription(_ points: [GoalPoint], metric: String, label: String) -> String {
+    /// The newest `maxPoints`, plus the goal's start reading (the first on or after `startedAt`) when it would be cut off.
+    public static func trimmed(_ points: [GoalPoint], to maxPoints: Int, keepingFrom startedAt: Date?) -> [GoalPoint] {
+        let sorted = oldestFirst(points)
+        return withUniqueIds(trim(sorted, to: maxPoints, keeping: startedAt.flatMap { at in sorted.first { $0.date >= at } }))
+    }
+
+    private static func trim(_ points: [GoalPoint], to maxPoints: Int, keeping start: GoalPoint?) -> [GoalPoint] {
+        guard points.count > maxPoints, maxPoints > 0 else { return points }
+        var kept = Array(points.suffix(maxPoints))
+        if let start, !kept.contains(where: { $0.date == start.date && $0.value == start.value }) {
+            kept.removeFirst()
+            kept.insert(start, at: 0)
+        }
+        return kept
+    }
+
+    /// Gives every point an identity of its own: the measurement id where it has one, else the date and its place in the list.
+    public static func withUniqueIds(_ points: [GoalPoint]) -> [GoalPoint] {
+        var seen = Set<String>()
+        return points.enumerated().map { i, p in
+            var q = p
+            if q.sourceId == nil || seen.contains(q.sourceId!) { q.sourceId = "\(p.date.timeIntervalSinceReferenceDate)#\(i)" }
+            seen.insert(q.sourceId!)
+            return q
+        }
+    }
+
+    /// What a chart says to VoiceOver. With the goal's start: "Body weight: start 84.6 kg, now 84.6 kg, 2 readings".
+    /// Without one (a history chart): first → latest.
+    public static func chartDescription(_ points: [GoalPoint], metric: String, label: String, start: Double? = nil) -> String {
         guard let first = points.first, let last = points.last else { return "\(label): no readings" }
         let n = points.count == 1 ? "1 reading" : "\(points.count) readings"
-        return "\(label): \(Metric.format(first.value, metric)) → \(Metric.format(last.value, metric)), \(n)"
+        guard let start else { return "\(label): \(Metric.format(first.value, metric)) → \(Metric.format(last.value, metric)), \(n)" }
+        return "\(label): start \(Metric.format(start, metric)), now \(Metric.format(last.value, metric)), \(n)"
+    }
+
+    /// How a chart's x axis is labelled: hours when everything is within a day or so, else dates. Never seconds.
+    public enum AxisUnit: Sendable { case hours, days }
+    public static func axisUnit(_ points: [GoalPoint]) -> AxisUnit {
+        guard let lo = points.map(\.date).min(), let hi = points.map(\.date).max() else { return .days }
+        return hi.timeIntervalSince(lo) < 1.5 * day ? .hours : .days
     }
 
     /// Where a goal stands. The start is `goalStart`; with only readings
@@ -393,9 +455,10 @@ public enum GoalMath {
             let since = now.addingTimeInterval(-26 * 7 * day)
             return workoutsPerWeekSeries(workouts.map(\.date).filter { $0 >= since }, now: now, calendar: cal)
         default:
+            // Readings at the same moment go by id, like the connector, so both pick the same latest and first.
             return measurements.filter { $0.kind == goal.metric }
-                .map { GoalPoint(date: $0.measuredAt, value: $0.value) }
-                .sorted { $0.date < $1.date }
+                .sorted { $0.measuredAt != $1.measuredAt ? $0.measuredAt < $1.measuredAt : $0.id.uuidString < $1.id.uuidString }
+                .map { GoalPoint(date: $0.measuredAt, value: $0.value, sourceId: $0.id.uuidString) }
         }
     }
 

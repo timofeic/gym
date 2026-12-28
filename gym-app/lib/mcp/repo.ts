@@ -72,7 +72,7 @@ export interface GymRepo {
   insertGoal(row: NewGoal): Promise<GoalRow>
   updateGoal(id: string, patch: GoalPatch): Promise<GoalRow | null>
   deleteGoal(id: string): Promise<boolean>
-  /** Newest first. */
+  /** Newest first; readings at the same moment by id. */
   measurements(opts: { kind?: string; since?: Date; limit?: number }): Promise<MeasurementRow[]>
   /** The earliest reading of this kind on or after `since`, whatever the history size. */
   firstMeasurement(kind: string, since: Date): Promise<MeasurementRow | null>
@@ -216,7 +216,8 @@ export async function supabaseRepo(opts: {
       let q = db.from('body_measurements').select('*').is('deleted_at', null)
       if (kind) q = q.eq('kind', kind)
       if (since) q = q.gte('measured_at', since.toISOString())
-      return must(await q.order('measured_at', { ascending: false }).limit(limit ?? 1000))
+      // Ties on the same moment break by id, as the app does, so both pick the same latest and first reading.
+      return must(await q.order('measured_at', { ascending: false }).order('id', { ascending: true }).limit(limit ?? 1000))
     },
     async firstMeasurement(kind, since) {
       const rows = must(

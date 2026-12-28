@@ -274,6 +274,19 @@ export function friendlyDateInSentence(when: Date, tz: string, now: Date): strin
   return /^(Today|Yesterday) /.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text
 }
 
+/** "on Saturday (…)", but "today (…)" and "yesterday (…)" with no "on". */
+export function onDay(when: Date, tz: string, now: Date): string {
+  const text = friendlyDateInSentence(when, tz, now)
+  return /^(today|yesterday) /.test(text) ? text : `on ${text}`
+}
+
+/** "today's workout (…)", "yesterday's workout (…)", else "the workout on Saturday (…)". */
+export function workoutOnDay(when: Date, tz: string, now: Date): string {
+  const text = friendlyDateInSentence(when, tz, now)
+  const m = /^(today|yesterday) (.*)$/.exec(text)
+  return m ? `${m[1]}'s workout ${m[2]}` : `the workout on ${text}`
+}
+
 /** One line per workout, eg "Yesterday (2026-11-13): Bench Press, 3 sets of 8 at 60 kg." */
 export function summariseWorkout(w: WorkoutRow, tz: string, now: Date): string {
   const when = friendlyDate(new Date(w.date), tz, now)
@@ -361,7 +374,7 @@ export function measurementIssues(kind: string, value: number): string[] {
   const range = KIND_RANGES[kind]
   if (range) {
     const [lo, hi, label, unit] = range
-    return Number.isFinite(value) && value >= lo && value <= hi ? [] : [`${label} must be between ${lo} and ${hi} ${unit}`]
+    return Number.isFinite(value) && value >= lo && value <= hi ? [] : [`${label} must be between ${lo} and ${hi}${unit === '%' ? '%' : ` ${unit}`}`]
   }
   if (!Number.isFinite(value) || value <= 0) return [`${kind.replace(/_/g, ' ')} must be more than 0`]
   if (value >= 10000) return [`${kind.replace(/_/g, ' ')} must be less than 10000`]
