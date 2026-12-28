@@ -80,3 +80,31 @@ what they should see. Weights are kilograms.
   the sign-in screen, and talks to production (not localhost).
 - **G2 Privacy.** The app asks for the microphone only when the LiveKit coach
   starts, with a clear reason. A privacy policy link is in Settings.
+
+## H. Goals and body measurements (Phase 1)
+
+Design: [goals-and-diet.md](goals-and-diet.md).
+
+- **H1 Set goals in Claude.** In Claude with the Gym connector: "Set a goal to
+  bench 100 kg for one rep by June", "Get to 80 kg body weight by 1 April",
+  "Get to 10% body fat". Each is read back, saved after "yes", and listed by
+  "what are my goals?" with its target and date.
+- **H2 Log a measurement in Claude.** "I weighed 84.2 this morning" and "body
+  fat 18.5%" are saved for today (person's timezone) and show in the app.
+- **H3 Apple Health.** With Apple Health holding weight and body fat samples
+  (as a smart scale writes them), the app asks for read-only Health permission
+  with a clear reason, then imports them. They show in the app and in
+  `goal_progress` without logging anything by hand. Importing twice makes no
+  duplicates. Saying no to Health leaves the rest of the app working.
+- **H4 Strength progress without testing a max.** A bench 1RM goal shows a
+  current estimated 1RM worked out from logged bench sets (e.g. 3×5 at 85 kg
+  gives about 99 kg), and updates after a new bench workout is logged.
+- **H5 Progress view.** The app's Goals screen shows each goal with start,
+  current, target, percent of the way, a trend chart, and whether it's on
+  pace for its date (or a projected date). Asking Claude "how am I tracking?"
+  gives the same numbers.
+- **H6 Edit and finish.** Change a goal's target or date, mark one achieved,
+  delete one (after a confirm). A goal whose target is reached shows as
+  achieved.
+- **H7 Only my data.** A second account sees none of the first account's
+  goals or measurements, in the app or through the connector.
