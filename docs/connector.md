@@ -94,10 +94,13 @@ signed-in person; someone else's ids get "Couldn't find that workout".
 Estimated 1RM is Epley, `weight × (1 + reps / 30)` (a single is the weight),
 best set per day in the person's timezone, counting the built-in exercise and
 the person's edited copy of it. Current is the latest day's best. Progress
-starts from the goal's start value. A goal set with nothing on record starts
-from the first reading on or after it was set, saved as its start the first
-time one exists, so a reading imported later with an earlier date can't move
-the start or flip the direction. The
+starts from the goal's start value, saved only when the person gives one or
+when the goal is set and a value exists then (for workouts per week, the
+count in the last 7 days). A goal set with nothing on record works its start
+out on every read, never saved: the first reading on or after it was set,
+ignoring deleted ones. So it follows corrections, deletes, backdated logs and
+late Apple Health imports, and a reading dated before the goal never moves
+the start or flips the direction. `goal_progress` only reads. The
 trend is the least-squares slope of the last 28 days (needs two readings at
 least 2 days apart), and "on pace" means that trend reaches the target by the
 end of the target date. Workouts per week counts the last 7 days. The iPhone

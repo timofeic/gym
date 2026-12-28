@@ -6,7 +6,6 @@ import SwiftUI
 /// Claude; this screen is for seeing how they're going, plus Apple Health.
 struct GoalsView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.scenePhase) private var scenePhase
     @State private var editing: GoalEditor.Mode?
 
     private var sortedGoals: [Goal] {
@@ -64,23 +63,37 @@ struct GoalsView: View {
             }
         }
         .refreshable {
-            await model.reloadGoals()
-            await model.reload(.workouts)
+            await model.reloadForGoals()
             await model.importFromHealth()
         }
-        // Goals and readings change through Claude too: reload when the tab
-        // shows and when the app comes back to the front.
-        .onAppear { Task { await model.reloadGoals() } }
-        .onChange(of: scenePhase) { old, new in
-            if new == .active && old != .active {
-                Task {
-                    await model.reloadGoals()
-                    await model.importFromHealth()
-                }
-            }
-        }
+        .reloadsGoals()
         .sheet(item: $editing) { GoalEditor(mode: $0) }
     }
+}
+
+/// Goals, readings and workouts change through Claude too: reload everything
+/// progress uses when the screen shows (switching back to the Goals tab
+/// included, on the list or a goal) and when the app comes back to the front.
+private struct ReloadsGoals: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { Task { await model.reloadForGoals() } }
+            .onChange(of: scenePhase) { old, new in
+                if new == .active && old != .active {
+                    Task {
+                        await model.reloadForGoals()
+                        await model.importFromHealth()
+                    }
+                }
+            }
+    }
+}
+
+private extension View {
+    func reloadsGoals() -> some View { modifier(ReloadsGoals()) }
 }
 
 private struct HealthSection: View {
@@ -142,7 +155,7 @@ struct GoalRow: View {
             }
             HStack {
                 if let percent = progress.percent { Text("\(percent)%").monospacedDigit() }
-                Text(GoalMath.paceText(progress, metric: goal.metric, targetDate: goal.targetDate, status: status))
+                Text(GoalMath.rowText(progress, metric: goal.metric, targetDate: goal.targetDate, status: goal.status))
             }
             .font(.caption).foregroundStyle(.secondary)
         }
@@ -186,11 +199,10 @@ struct GoalDetailView: View {
 
     private func content(_ goal: Goal) -> some View {
         let p = model.progress(for: goal)
-        let status = GoalMath.shownStatus(goal, p)
         let shown = chartPoints(goal, p)
         return List {
             Section {
-                HStack { StatusBadge(badge: GoalBadge(goal, p)); Spacer() }
+                LabeledContent("Status") { StatusBadge(badge: GoalBadge(goal, p)) }
                 LabeledContent("Start", value: p.start.map { Metric.format($0, goal.metric) } ?? "–")
                     .accessibilityIdentifier("goalStart")
                 LabeledContent("Current", value: p.current.map { Metric.format($0, goal.metric) } ?? "–")
@@ -226,7 +238,7 @@ struct GoalDetailView: View {
                     .accessibilityIdentifier("goalChart")
                 }
                 if let trend = GoalMath.trendText(p, metric: goal.metric) { Text(trend).font(.subheadline) }
-                Text(GoalMath.paceText(p, metric: goal.metric, targetDate: goal.targetDate, status: status))
+                Text(GoalMath.paceText(p, metric: goal.metric, targetDate: goal.targetDate, status: goal.status))
                     .font(.subheadline).accessibilityIdentifier("goalPace")
                 if goal.metric == Metric.oneRepMax {
                     Text("Estimated from your logged sets: weight × (1 + reps ÷ 30), best set each day.")
@@ -259,7 +271,8 @@ struct GoalDetailView: View {
         }
         .navigationTitle(model.label(for: goal))
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await model.reloadGoals(); await model.reload(.workouts) }
+        .refreshable { await model.reloadForGoals() }
+        .reloadsGoals()
         .sheet(item: $editing) { GoalEditor(mode: $0) }
     }
 
@@ -328,11 +341,14 @@ struct MeasurementHistoryView: View {
             }
         }
         .navigationTitle(Metric.label(kind))
-        .confirmationDialog("Delete this reading?", isPresented: .init(
-            get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), titleVisibility: .visible, presenting: toDelete
+        // An alert, not a confirmation dialog: it says which reading, and
+        // doesn't point at some other part of the screen.
+        .alert(toDelete.map { "Delete \(Metric.format($0.value, kind)) on \($0.measuredAt.formatted(.dateTime.day().month(.abbreviated)))?" } ?? "",
+               isPresented: .init(get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), presenting: toDelete
         ) { m in
             Button("Delete", role: .destructive) { Task { await model.deleteMeasurement(m) } }
                 .accessibilityIdentifier("confirmDeleteMeasurement")
+            Button("Cancel", role: .cancel) {}
         } message: { m in
             Text(m.source == HealthImport.source
                  ? "It stays in the Health app, but Gym won't import it again."
@@ -437,14 +453,18 @@ struct GoalEditor: View {
                 }
             }
             .onAppear(perform: fill)
+            // A clash message is about the old choice.
+            .onChange(of: kind) { problem = nil }
+            .onChange(of: exerciseId) { problem = nil }
         }
     }
 
-    /// The latest value on record, which a new goal starts from.
+    /// What a new goal saves as its start: the latest value on record, or
+    /// for workouts per week the last 7 days' count (GoalMath.newGoalStart).
     private var currentValue: Double? {
-        let draft = Goal(metric: kind.metric, exerciseId: kind == .oneRepMax ? exerciseId : nil, targetValue: 0)
         if kind == .oneRepMax && exerciseId == nil { return nil }
-        return model.progress(for: draft).current
+        let draft = Goal(metric: kind.metric, exerciseId: kind == .oneRepMax ? exerciseId : nil, targetValue: 0)
+        return model.newGoalStart(for: draft)
     }
 
     private func fill() {
@@ -483,7 +503,7 @@ struct GoalEditor: View {
                 problem = "There's already an active goal for this. Edit that one instead."
                 return
             }
-            let g = Goal(metric: kind.metric, exerciseId: ex, startValue: currentValue.map(GoalMath.round1), targetValue: t,
+            let g = Goal(metric: kind.metric, exerciseId: ex, startValue: currentValue, targetValue: t,
                          targetDate: targetDate, note: trimmedNote.isEmpty ? nil : trimmedNote)
             if await model.changeGoals({ try await model.store.addGoal(g) }) { dismiss() }
         }

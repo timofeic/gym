@@ -246,7 +246,7 @@ export function createGymServer(tools: GymTools): McpServer {
 
   server.registerTool('set_goal', {
     title: 'Set a goal',
-    description: 'Saves a goal. metric is a body measurement kind (weight_kg, body_fat_pct, waist_cm, ...), exercise_1rm with an exercise (progress uses the estimated 1RM from logged sets: Epley, best set per day), or workouts_per_week. The start is the latest value on record unless given. One active goal per metric (and exercise). Read it back and get a yes first.',
+    description: 'Saves a goal. metric is a body measurement kind (weight_kg, body_fat_pct, waist_cm, ...), exercise_1rm with an exercise (progress uses the estimated 1RM from logged sets: Epley, best set per day), or workouts_per_week. The start is the latest value on record (for workouts_per_week, the workouts in the last 7 days) unless given; with nothing on record, progress starts from the first reading after the goal was set. One active goal per metric (and exercise). Read it back and get a yes first.',
     inputSchema: {
       metric: z.string().optional().describe('weight_kg, body_fat_pct, waist_cm, another measurement kind, exercise_1rm or workouts_per_week. Leave out with an exercise for a 1RM goal.'),
       exercise: z.string().optional().describe('For exercise_1rm: the exercise, loose names work, eg "bench"'),

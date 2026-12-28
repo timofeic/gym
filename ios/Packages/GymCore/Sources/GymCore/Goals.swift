@@ -113,7 +113,9 @@ public enum Metric {
     public static func targetProblems(_ metric: String, _ target: Double) -> [String] {
         guard target.isFinite else { return ["The target must be a number"] }
         switch metric {
-        case oneRepMax: return target > 0 && target <= 1000 ? [] : ["A 1RM target must be between 1 and 1000 kg"]
+        case oneRepMax:
+            let maxKg = Limits.weight.upperBound
+            return target > 0 && target <= maxKg ? [] : ["A 1RM target must be between 1 and \(maxKg.formatted()) kg"]
         case workoutsPerWeek: return target >= 1 && target <= 14 ? [] : ["Workouts per week must be between 1 and 14"]
         default:
             if let r = ranges[metric] {
@@ -207,6 +209,11 @@ public enum GoalMath {
         return points
     }
 
+    /// Workouts in the 7 days up to `at`: a weekly goal's start, saved when it's set.
+    public static func workoutsInWeek(_ dates: [Date], to at: Date) -> Int {
+        dates.filter { $0 <= at && $0 > at.addingTimeInterval(-7 * day) }.count
+    }
+
     /// The local day as YYYY-MM-DD.
     public static func isoDate(_ date: Date, calendar cal: Calendar) -> String {
         let c = cal.dateComponents([.year, .month, .day], from: date)
@@ -233,13 +240,36 @@ public enum GoalMath {
     }
 
     /// A goal's start: the one saved, else the first reading on or after the
-    /// goal was set. A goal is only saved without a start when nothing was on
-    /// record, so readings dated before it arrived later (eg an Apple Health
-    /// import) and must never redefine where it started, or which way it's
-    /// going. Nil until such a reading exists; the app saves it the first time.
-    public static func frozenStart(_ startValue: Double?, startedAt: Date, points: [GoalPoint]) -> Double? {
+    /// goal was set. Worked out on every read and never saved, so it follows
+    /// edits, deletes, backdated logs and late Apple Health imports. Readings
+    /// from before the goal never define where it started, or which way it's
+    /// going. Nil until such a reading exists. Not for workouts per week: see
+    /// `weeklyGoalStart`.
+    public static func goalStart(_ startValue: Double?, startedAt: Date, points: [GoalPoint]) -> Double? {
         if let startValue { return startValue }
         return points.sorted { $0.date < $1.date }.first { $0.date >= startedAt }.map { round1($0.value) }
+    }
+
+    /// A workouts-per-week goal's start: the one saved (a new goal saves the
+    /// last 7 days' count), else the count in the 7 days up to when it was
+    /// set. Never from the weekly series, whose points sit on Sunday week starts.
+    public static func weeklyGoalStart(_ startValue: Double?, startedAt: Date, workoutDates: [Date]) -> Double {
+        startValue ?? Double(workoutsInWeek(workoutDates, to: startedAt))
+    }
+
+    /// What a new goal saves as its start: the last 7 days' count for workouts
+    /// per week, else the latest reading, else nil.
+    public static func newGoalStart(metric: String, points: [GoalPoint], workoutDates: [Date], now: Date) -> Double? {
+        if metric == Metric.workoutsPerWeek { return Double(workoutsInWeek(workoutDates, to: now)) }
+        return points.max { $0.date < $1.date }.map { round1($0.value) }
+    }
+
+    /// `newGoalStart` for a draft goal, from the app's data.
+    public static func newGoalStart(for goal: Goal, measurements: [BodyMeasurement], workouts: [Workout],
+                                    exercises: [Exercise], now: Date, calendar cal: Calendar) -> Double? {
+        newGoalStart(metric: goal.metric,
+                     points: series(for: goal, measurements: measurements, workouts: workouts, exercises: exercises, now: now, calendar: cal),
+                     workoutDates: workouts.map(\.date), now: now)
     }
 
     /// "needs to drop 0.31 kg a week", "needs to rise 2.5 kg a week".
@@ -260,8 +290,9 @@ public enum GoalMath {
         return last.map { GoalPoint(date: $0.key, value: $0.value.value) }.sorted { $0.date < $1.date }
     }
 
-    /// Where a goal stands. The start is `frozenStart`; with only readings
-    /// from before the goal, it's the latest one (so 0% of the way). The trend is the
+    /// Where a goal stands. The start is `goalStart`; with only readings
+    /// from before the goal, it's the latest one (so 0% of the way). Weekly
+    /// goals pass `weeklyGoalStart`. The trend is the
     /// least-squares slope over the last 4 weeks. On pace means the trend
     /// reaches the target by the end of its date.
     public static func progress(startValue: Double?, targetValue target: Double, targetDate: String?, startedAt: Date,
@@ -271,7 +302,7 @@ public enum GoalMath {
             return GoalProgress(start: startValue.map(round1), current: nil, target: target, percent: nil, reached: false,
                                 trendPerWeek: nil, pace: .noData, projectedDate: nil, neededPerWeek: nil, points: [])
         }
-        let start = startValue ?? (points.first { $0.date >= startedAt } ?? last).value
+        let start = goalStart(startValue, startedAt: startedAt, points: points) ?? last.value
         let current = last.value
         let up = target >= start
         let reached = up ? current >= target : current <= target
@@ -333,7 +364,10 @@ public enum GoalMath {
 
     public static func progress(for goal: Goal, measurements: [BodyMeasurement], workouts: [Workout],
                                 exercises: [Exercise], now: Date, calendar cal: Calendar) -> GoalProgress {
-        progress(startValue: goal.startValue, targetValue: goal.targetValue, targetDate: goal.targetDate, startedAt: goal.startedAt,
+        let start = goal.metric == Metric.workoutsPerWeek
+            ? weeklyGoalStart(goal.startValue, startedAt: goal.startedAt, workoutDates: workouts.map(\.date))
+            : goal.startValue
+        return progress(startValue: start, targetValue: goal.targetValue, targetDate: goal.targetDate, startedAt: goal.startedAt,
                  points: series(for: goal, measurements: measurements, workouts: workouts, exercises: exercises, now: now, calendar: cal),
                  now: now, calendar: cal)
     }
@@ -371,6 +405,7 @@ public enum GoalMath {
     /// One line on pace, for the Goals screen.
     public static func paceText(_ p: GoalProgress, metric: String, targetDate: String?, status: GoalStatus) -> String {
         func perWeek(_ v: Double) -> String { neededText(v, metric: metric) }
+        if status == .dropped { return "Dropped" }
         switch p.pace {
         case .reached: return status == .achieved ? "Achieved" : "Target reached"
         case .onPace:
@@ -390,6 +425,14 @@ public enum GoalMath {
                 : metric == Metric.workoutsPerWeek ? "Log a workout to see progress"
                 : "No readings yet: log one through Claude or import from Apple Health"
         }
+    }
+
+    /// The list card's line: the pace, plus which way and how fast it's
+    /// going (the detail screen shows the same as its trend line).
+    public static func rowText(_ p: GoalProgress, metric: String, targetDate: String?, status: GoalStatus) -> String {
+        let pace = paceText(p, metric: metric, targetDate: targetDate, status: status)
+        guard status != .dropped, p.pace != .reached, let trend = trendText(p, metric: metric) else { return pace }
+        return "\(pace) · \(trend.prefix(1).lowercased())\(trend.dropFirst().replacingOccurrences(of: " over 4 weeks", with: ""))"
     }
 
     public static func trendText(_ p: GoalProgress, metric: String) -> String? {

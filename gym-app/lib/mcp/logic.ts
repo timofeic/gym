@@ -249,7 +249,7 @@ export function fmtKg(weight: number | string): string {
 }
 
 export function describeEntry(name: string, sets: number, reps: number, weight: number | string): string {
-  const base = `${name ? `${name}, ` : ''}${sets} sets of ${reps}`
+  const base = `${name ? `${name}, ` : ''}${sets} set${Number(sets) === 1 ? '' : 's'} of ${reps}`
   return Number(weight) === 0 ? base : `${base} at ${fmtKg(weight)}`
 }
 
@@ -266,6 +266,12 @@ export function friendlyDate(when: Date, tz: string, now: Date): string {
   const label =
     delta === 0 ? 'Today' : delta === 1 ? 'Yesterday' : delta > 1 && delta < 7 ? weekday : `${weekday} ${local.day} ${MONTHS[local.month - 1]}`
   return `${label} (${isoDate(local)})`
+}
+
+/** friendlyDate for the middle of a sentence: "today (…)", "yesterday (…)", but "Saturday (…)". */
+export function friendlyDateInSentence(when: Date, tz: string, now: Date): string {
+  const text = friendlyDate(when, tz, now)
+  return /^(Today|Yesterday) /.test(text) ? text.charAt(0).toLowerCase() + text.slice(1) : text
 }
 
 /** One line per workout, eg "Yesterday (2026-11-13): Bench Press, 3 sets of 8 at 60 kg." */
@@ -323,6 +329,12 @@ export function workoutsPerWeekSeries(workoutDates: string[], now: Date, tz: str
   }
   points.push({ date: now, value: recent })
   return points
+}
+
+/** Workouts in the 7 days up to `at`: a weekly goal's start, saved when it's set. */
+export function workoutsInWeekTo(workoutDates: string[], at: Date): number {
+  const t = at.getTime()
+  return workoutDates.map(d => new Date(d).getTime()).filter(x => x <= t && x > t - 7 * DAY_MS).length
 }
 
 export const KIND_ALIASES: Record<string, string> = {
@@ -430,15 +442,31 @@ function slopePerDay(points: Point[]): number {
 
 /**
  * A goal's start: the one saved, else the first reading on or after the goal
- * was set. A goal is only saved without a start when nothing was on record,
- * so readings dated before it arrived later (eg an Apple Health import) and
- * must never redefine where it started, or which way it's going. Null until
- * such a reading exists; callers save it to start_value the first time.
+ * was set. Worked out on every read and never saved, so it follows edits,
+ * deletes, backdated logs and late Apple Health imports. Readings from before
+ * the goal never define where it started, or which way it's going. Null
+ * until such a reading exists. Not for workouts per week: see weeklyGoalStart.
  */
-export function frozenStart(startValue: number | null, startedAt: Date, points: Point[]): number | null {
+export function goalStart(startValue: number | null, startedAt: Date, points: Point[]): number | null {
   if (startValue !== null) return startValue
   const after = [...points].sort((a, b) => a.date.getTime() - b.date.getTime()).find(p => p.date.getTime() >= startedAt.getTime())
   return after ? round1(after.value) : null
+}
+
+/**
+ * A workouts-per-week goal's start: the one saved (set_goal saves the last 7
+ * days' count), else the count in the 7 days up to when it was set. Never
+ * from the weekly series, whose points sit on Sunday week starts.
+ */
+export function weeklyGoalStart(startValue: number | null, startedAt: Date, workoutDates: string[]): number {
+  return startValue ?? workoutsInWeekTo(workoutDates, startedAt)
+}
+
+/** What a new goal saves as its start: the last 7 days' count for workouts per week, else the latest reading, else null. */
+export function newGoalStart(metric: string, points: Point[], workoutDates: string[], now: Date): number | null {
+  if (metric === WORKOUTS_PER_WEEK) return workoutsInWeekTo(workoutDates, now)
+  const sorted = [...points].sort((a, b) => a.date.getTime() - b.date.getTime())
+  return sorted.length ? round1(sorted[sorted.length - 1].value) : null
 }
 
 /** "needs to drop 0.31 kg a week", "needs to rise 2.5 kg a week". */
@@ -449,8 +477,8 @@ export function neededText(perWeek: number, metric: string): string {
 
 /**
  * Where a goal stands. `points` is the metric's history, oldest first. The
- * start is frozenStart(); with only readings from before the goal, it's the
- * latest one (so 0% of the way). The trend is the least-squares slope over the last 4
+ * start is goalStart(); with only readings from before the goal, it's the
+ * latest one (so 0% of the way). Weekly goals pass weeklyGoalStart(). The trend is the least-squares slope over the last 4
  * weeks. On pace means the trend reaches the target by the end of its date.
  */
 export function goalProgress(input: {
@@ -470,8 +498,7 @@ export function goalProgress(input: {
   }
   if (!points.length) return { ...base, start: input.startValue === null ? null : round1(input.startValue) }
 
-  const after = points.find(p => p.date.getTime() >= input.startedAt.getTime())
-  const start = input.startValue ?? (after ?? points[points.length - 1]).value
+  const start = goalStart(input.startValue, input.startedAt, points) ?? points[points.length - 1].value
   const current = points[points.length - 1].value
   const up = target >= start
   const reached = up ? current >= target : current <= target

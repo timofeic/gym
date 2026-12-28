@@ -19,8 +19,9 @@ const goalRow = (g: Partial<GoalRow>): GoalRow => ({
   updated_at: NOW.toISOString(), ...g,
 })
 
-function fakeRepo(exercises: Exercise[], measurements: MeasurementRow[] = []) {
+function fakeRepo(exercises: Exercise[], measurements: MeasurementRow[] = [], workoutDates: string[] = []) {
   const goals: GoalRow[] = []
+  const goalWrites: string[] = []
   let n = 0
   const nope = () => { throw new Error('not used here') }
   const repo = {
@@ -28,8 +29,18 @@ function fakeRepo(exercises: Exercise[], measurements: MeasurementRow[] = []) {
     goals,
     allExercises: async () => exercises,
     exerciseHistory: async () => [],
-    workoutsBetween: async () => [],
-    measurements: async () => measurements.filter(m => !m.deleted_at),
+    workoutsBetween: async (from: Date, to: Date) => workoutDates
+      .filter(d => new Date(d) >= from && new Date(d) < to).map((date, i) => ({ id: `w${i}`, date })),
+    measurements: async () => [...measurements].filter(m => !m.deleted_at)
+      .sort((a, b) => (a.measured_at < b.measured_at ? 1 : -1)),
+    insertMeasurement: async (row: Partial<MeasurementRow>) => {
+      const m = {
+        id: `m${measurements.length + 1}`, user_id: ME, source: 'manual', source_sample_id: null, note: null, deleted_at: null,
+        measured_at: NOW.toISOString(), ...row,
+      } as MeasurementRow
+      measurements.push(m)
+      return m
+    },
     getMeasurement: async (id: string) => measurements.find(m => m.id === id && !m.deleted_at) ?? null,
     updateMeasurement: async (id: string, patch: Partial<MeasurementRow>) => {
       const m = measurements.find(x => x.id === id && !x.deleted_at)
@@ -58,6 +69,7 @@ function fakeRepo(exercises: Exercise[], measurements: MeasurementRow[] = []) {
       return g
     },
     updateGoal: async (id: string, patch: Partial<GoalRow>) => {
+      goalWrites.push(id)
       const g = goals.find(x => x.id === id)
       if (!g) return null
       Object.assign(g, patch)
@@ -65,9 +77,9 @@ function fakeRepo(exercises: Exercise[], measurements: MeasurementRow[] = []) {
     },
     deleteGoal: nope, categories: nope, addCategory: nope, insertExercise: nope, updateExercise: nope, logWorkout: nope,
     recentWorkouts: nope, getWorkout: nope, getEntry: nope, addEntries: nope, updateEntry: nope, deleteEntry: nope,
-    setWorkoutDate: nope, deleteWorkout: nope, moveEntries: nope, insertMeasurement: nope,
+    setWorkoutDate: nope, deleteWorkout: nope, moveEntries: nope,
   }
-  return { repo: { ...repo, goals: async () => goals } as unknown as GymRepo, goals, measurements }
+  return { repo: { ...repo, goals: async () => goals } as unknown as GymRepo, goals, measurements, goalWrites }
 }
 
 describe('one active goal per metric', () => {
@@ -140,16 +152,85 @@ describe('list_goals', () => {
 })
 
 describe('a goal set with nothing on record', () => {
-  it('saves its start from the first reading after it was set, ignoring older ones imported later', async () => {
-    const at = (h: number) => new Date(Date.UTC(2026, 11, 27, h)).toISOString()
-    const m = (id: string, h: number, value: number, source: 'manual' | 'apple_health' = 'manual') =>
-      ({ id, user_id: ME, kind: 'weight_kg', value, measured_at: at(h), source, source_sample_id: null, note: null, deleted_at: null })
-    const f = fakeRepo([], [m('m1', 9, 70, 'apple_health'), m('m2', 11, 84.2), m('m3', 12, 83.9, 'apple_health')].reverse())
-    const tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
+  const at = (h: number, day = 27) => new Date(Date.UTC(2026, 11, day, h)).toISOString()
+  const m = (id: string, h: number, value: number, source: 'manual' | 'apple_health' = 'manual') =>
+    ({ id, user_id: ME, kind: 'weight_kg', value, measured_at: at(h), source, source_sample_id: null, note: null, deleted_at: null })
+  const W1 = '77777777-7777-4777-8777-777777777771', W2 = '77777777-7777-4777-8777-777777777772'
+  let f: ReturnType<typeof fakeRepo>
+  let tools: GymTools
+  const start = async () => (await tools.goalProgress('g')).data!.goals as { start: number; current: number; reached: boolean }[]
+
+  beforeEach(() => {
+    f = fakeRepo([], [m('m1', 9, 70, 'apple_health'), m(W1, 11, 84.2), m('m3', 12, 83.9, 'apple_health')])
+    tools = new GymTools(f.repo, 'Australia/Melbourne', () => NOW)
     f.goals.push(goalRow({ id: 'g', metric: 'weight_kg', start_value: null, target_value: 80, started_at: at(10) }))
-    const p = await tools.goalProgress('g')
-    expect(p.data!.goals).toMatchObject([{ start: 84.2, current: 83.9, reached: false }])
-    expect(f.goals[0].start_value).toBe(84.2)
+  })
+
+  it('starts from the first reading after it was set, ignoring older ones, and goal_progress saves nothing', async () => {
+    expect(await start()).toMatchObject([{ start: 84.2, current: 83.9, reached: false }])
+    expect(f.goals[0].start_value).toBeNull()
+    expect(f.goalWrites).toEqual([])
+  })
+
+  it('an earlier reading that is still after the goal, arriving later, becomes the start', async () => {
+    await start()
+    f.measurements.push({ ...m(W2, 10, 85, 'apple_health'), measured_at: new Date(Date.UTC(2026, 11, 27, 10, 30)).toISOString() })
+    expect((await start())[0].start).toBe(85)
+  })
+
+  it('correcting or deleting the reading that was the start moves the start', async () => {
+    await start()
+    expect((await tools.updateMeasurement({ measurementId: W1, value: 84.6 })).isError).toBeFalsy()
+    expect((await start())[0].start).toBe(84.6)
+    expect((await tools.deleteMeasurement(W1)).isError).toBeFalsy()
+    expect((await start())[0].start).toBe(83.9)
+    expect(f.goalWrites).toEqual([])
+  })
+})
+
+describe('setting goals', () => {
+  const bench: Exercise = { id: BENCH, name: 'Bench Press', is_default: true, user_id: null, parent_exercise_id: null }
+
+  it('a workouts-per-week goal saves the last 7 days\' count as its start, 0 with none', async () => {
+    const none = fakeRepo([])
+    const r0 = await new GymTools(none.repo, 'Australia/Melbourne', () => NOW).setGoal({ metric: 'workouts_per_week', target: 4 })
+    expect(r0.data!.goal).toMatchObject({ start: 0 })
+    const days = ['2026-12-10', '2026-12-22', '2026-12-24', '2026-12-26'].map(d => `${d}T00:00:00Z`)
+    const some = fakeRepo([], [], days)
+    const r = await new GymTools(some.repo, 'Australia/Melbourne', () => NOW).setGoal({ metric: 'workouts_per_week', target: 4 })
+    expect(r.data!.goal).toMatchObject({ start: 3 })
+  })
+
+  it('caps a 1RM target at 500 kg, the same as logging', async () => {
+    const tools = new GymTools(fakeRepo([bench]).repo, 'Australia/Melbourne', () => NOW)
+    const r = await tools.setGoal({ exercise: 'bench press', target: 1000 })
+    expect(r.isError).toBe(true)
+    expect(r.text).toContain('between 1 and 500 kg')
+    expect((await tools.setGoal({ exercise: 'bench press', target: 500 })).isError).toBeFalsy()
+  })
+
+  it('names the exercise and says 1RM when nothing is logged for it yet', async () => {
+    const tools = new GymTools(fakeRepo([bench]).repo, 'Australia/Melbourne', () => NOW)
+    const r = await tools.setGoal({ exercise: 'bench press', target: 100 })
+    expect(r.text).toContain('No Bench Press 1RM (estimated) on record yet')
+  })
+})
+
+describe('progress text by status', () => {
+  const reachedGoal = (status: GoalRow['status']) => {
+    const f = fakeRepo([], [{ id: 'r', user_id: ME, kind: 'weight_kg', value: 79, measured_at: '2026-12-27T00:00:00Z', source: 'manual', source_sample_id: null, note: null, deleted_at: null }])
+    f.goals.push(goalRow({ id: 'g', start_value: 84, target_value: 80, status }))
+    return new GymTools(f.repo, 'Australia/Melbourne', () => NOW).goalProgress('g')
+  }
+
+  it('says Achieved only for an achieved goal, Target reached for an active one, Dropped for a dropped one', async () => {
+    expect((await reachedGoal('achieved')).text).toContain('. Achieved.')
+    const active = (await reachedGoal('active')).text
+    expect(active).toContain('Target reached')
+    expect(active).not.toContain('Achieved')
+    const dropped = (await reachedGoal('dropped')).text
+    expect(dropped).toContain('. Dropped.')
+    expect(dropped).not.toMatch(/Target reached|Achieved|pace/i)
   })
 })
 
@@ -183,6 +264,13 @@ describe('correcting body measurements', () => {
     expect(r.text).toMatch(/Apple Health/)
     expect(f.measurements.find(m => m.id === H1)!.deleted_at).toBeTruthy()
     expect((await tools.measurements({})).text).not.toContain(H1)
+  })
+
+  it('says day names with a capital inside sentences', async () => {
+    f.measurements.push({ ...row('88888888-8888-4888-8888-888888888888', 'manual'), measured_at: '2026-12-26T01:00:00Z' })
+    expect((await tools.deleteMeasurement('88888888-8888-4888-8888-888888888888')).text).toContain('from Saturday (2026-12-26)')
+    expect((await tools.logMeasurement({ kind: 'weight', value: 84, date: '2026-12-14' })).text).toContain('for Monday 14 December (2026-12-14)')
+    expect((await tools.logMeasurement({ kind: 'weight', value: 84 })).text).toContain('for today (2026-12-28)')
   })
 
   it('needs a real id', async () => {

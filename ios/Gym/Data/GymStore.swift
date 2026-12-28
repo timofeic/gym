@@ -266,13 +266,6 @@ struct GymStore: Sendable {
         }
     }
 
-    /// Saves a goal's start the first time a reading exists for it.
-    func saveStart(_ goal: Goal, _ start: Double) async throws {
-        struct Start: Encodable { let start_value: Double; let updated_at: Date }
-        try await db.from("goals").update(Start(start_value: start, updated_at: Date())).eq("id", value: goal.id)
-            .is("start_value", value: nil).execute()
-    }
-
     /// Saves Apple Health readings. A sample already imported is skipped, so
     /// importing again adds nothing. Returns how many rows were new.
     @discardableResult

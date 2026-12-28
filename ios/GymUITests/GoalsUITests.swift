@@ -83,7 +83,8 @@ final class GoalsUITests: XCTestCase {
         achieve.tap()
         XCTAssertTrue(app.buttons["markActive"].waitForExistence(timeout: 10), "Achieved goals can be made active again")
         app.swipeDown()
-        XCTAssertTrue(app.staticTexts["Achieved"].waitForExistence(timeout: 5), "Shows as achieved")
+        let achieved = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Achieved'")).firstMatch
+        XCTAssertTrue(achieved.waitForExistence(timeout: 5), "Shows as achieved")
         shot("H-goal-achieved")
 
         // Delete, after a confirm.

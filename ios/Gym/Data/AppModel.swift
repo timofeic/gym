@@ -58,7 +58,6 @@ final class AppModel {
             (recent, history) = (Library.relabel(r, using: e), Library.relabel(h, using: e))
             (goals, measurements) = (g, m)
         }
-        await freezeStarts()
         loaded = true
         if healthConnected { await importFromHealth() }
     }
@@ -71,23 +70,24 @@ final class AppModel {
             async let ms = store.measurements()
             (goals, measurements) = try await (gs, ms)
         }
-        await freezeStarts()
     }
 
-    /// A goal set with nothing on record gets its start saved from the first
-    /// reading on or after it was set, once there is one, so a reading
-    /// imported later with an earlier date can't move it (GoalMath.frozenStart).
-    private func freezeStarts() async {
-        for (i, goal) in goals.enumerated() where goal.startValue == nil {
-            let points = GoalMath.series(for: goal, measurements: measurements, workouts: history, exercises: exercises,
-                                         now: Date(), calendar: calendar)
-            guard let start = GoalMath.frozenStart(nil, startedAt: goal.startedAt, points: points) else { continue }
-            do {
-                try await store.saveStart(goal, start)
-                if goals.indices.contains(i), goals[i].id == goal.id { goals[i].startValue = start }
-            } catch {
-                // Progress still shows the same start; it's saved next time.
-            }
+    /// Everything goal progress uses: goals, readings, and the workouts and
+    /// exercises 1RM and workouts-per-week progress come from. Goals and
+    /// workouts change through Claude too, so the Goals tab calls this when
+    /// it shows and when the app comes back to the front. Only reads: a goal
+    /// saved without a start works it out from these every time
+    /// (GoalMath.goalStart).
+    func reloadForGoals() async {
+        await attempt {
+            async let gs = store.goals()
+            async let ms = store.measurements()
+            async let ex = store.exercises()
+            async let rec = store.recentWorkouts()
+            async let all = store.allWorkouts()
+            let (g, m, e, r, h) = try await (gs, ms, ex, rec, all)
+            (goals, measurements, exercises) = (g, m, e)
+            (recent, history) = (Library.relabel(r, using: e), Library.relabel(h, using: e))
         }
     }
 
@@ -110,6 +110,10 @@ final class AppModel {
 
     func progress(for goal: Goal, now: Date = Date()) -> GoalProgress {
         GoalMath.progress(for: goal, measurements: measurements, workouts: history, exercises: exercises, now: now, calendar: calendar)
+    }
+
+    func newGoalStart(for goal: Goal, now: Date = Date()) -> Double? {
+        GoalMath.newGoalStart(for: goal, measurements: measurements, workouts: history, exercises: exercises, now: now, calendar: calendar)
     }
 
     func exerciseName(for goal: Goal) -> String? { GoalMath.exerciseName(for: goal, in: exercises) }

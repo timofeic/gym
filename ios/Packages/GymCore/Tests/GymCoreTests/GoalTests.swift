@@ -71,7 +71,9 @@ struct MetricTests {
         #expect(Metric.targetProblems("weight_kg", 80).isEmpty)
         #expect(Metric.targetProblems("weight_kg", 8000) == ["Target weight must be between 20 and 400 kg"])
         #expect(Metric.targetProblems("body_fat_pct", 0.1) == ["Target body fat must be between 2 and 75 %"])
-        #expect(Metric.targetProblems("exercise_1rm", 0) == ["A 1RM target must be between 1 and 1000 kg"])
+        #expect(Metric.targetProblems("exercise_1rm", 0) == ["A 1RM target must be between 1 and 500 kg"])
+        #expect(Metric.targetProblems("exercise_1rm", 1000) == ["A 1RM target must be between 1 and 500 kg"])
+        #expect(Metric.targetProblems("exercise_1rm", 500).isEmpty)
         #expect(Metric.targetProblems("workouts_per_week", 20) == ["Workouts per week must be between 1 and 14"])
     }
 
@@ -98,6 +100,45 @@ struct WorkoutsPerWeekTests {
         #expect(series.map(\.value) == [2, 3, 3])
         #expect(series[0].date == day("2026-11-29", 0))
         #expect(series[2].date == now)
+    }
+}
+
+@Suite("Workouts per week goals")
+struct WeeklyGoalTests {
+    // Thursday 17 Dec, a goal set midweek. Week points are dated at their
+    // Sunday, so they must never define the start.
+    let set = day("2026-12-17", 12)
+    let dates = ["2026-12-08", "2026-12-10", "2026-12-12", "2026-12-15", "2026-12-16"].map { day($0) }
+
+    @Test func aNewGoalStartsFromTheWorkoutsInTheLastSevenDays() {
+        #expect(GoalMath.workoutsInWeek(dates, to: set) == 3)
+        #expect(GoalMath.newGoalStart(metric: "workouts_per_week", points: [], workoutDates: dates, now: set) == 3)
+        #expect(GoalMath.newGoalStart(metric: "workouts_per_week", points: [], workoutDates: [], now: set) == 0)
+    }
+
+    @Test func otherGoalsStartFromTheLatestReadingOrNothing() {
+        let pts = [point("2026-12-01", 88), point("2026-12-10", 87.25)]
+        #expect(GoalMath.newGoalStart(metric: "weight_kg", points: pts, workoutDates: [], now: set) == 87.3)
+        #expect(GoalMath.newGoalStart(metric: "weight_kg", points: [], workoutDates: [], now: set) == nil)
+    }
+
+    @Test func aWeeklyGoalSavedWithoutAStartCountsTheSevenDaysToWhenItWasSet() {
+        let now = day("2026-12-24", 12)
+        let all = dates + ["2026-12-18", "2026-12-21", "2026-12-22", "2026-12-23"].map { day($0) }
+        let start = GoalMath.weeklyGoalStart(nil, startedAt: set, workoutDates: all)
+        #expect(start == 3)
+        #expect(GoalMath.weeklyGoalStart(2, startedAt: set, workoutDates: all) == 2)
+        let p = GoalMath.progress(startValue: start, targetValue: 5, targetDate: nil, startedAt: set,
+                                  points: GoalMath.workoutsPerWeekSeries(all, now: now, calendar: melbourne), now: now, calendar: melbourne)
+        #expect(p.start == 3)
+        #expect(p.current == 4)
+        #expect(p.percent == 50)
+        // progress(for:) does the same for a goal saved without a start.
+        let goal = Goal(metric: "workouts_per_week", targetValue: 5, startedAt: set)
+        let workouts = all.map { Workout(date: $0, entries: []) }
+        let viaGoal = GoalMath.progress(for: goal, measurements: [], workouts: workouts, exercises: [], now: now, calendar: melbourne)
+        #expect(viaGoal.start == 3)
+        #expect(viaGoal.percent == 50)
     }
 }
 
@@ -162,9 +203,21 @@ struct GoalProgressTests {
         let p = GoalMath.progress(startValue: nil, targetValue: 80, targetDate: nil, startedAt: day("2026-12-12"),
                                   points: points, now: now, calendar: melbourne)
         #expect(p.start == 86)
-        #expect(GoalMath.frozenStart(nil, startedAt: day("2026-12-12"), points: points) == 86)
-        #expect(GoalMath.frozenStart(84, startedAt: day("2026-12-12"), points: points) == 84)
-        #expect(GoalMath.frozenStart(nil, startedAt: day("2026-12-21"), points: points) == nil)
+        #expect(GoalMath.goalStart(nil, startedAt: day("2026-12-12"), points: points) == 86)
+        #expect(GoalMath.goalStart(84, startedAt: day("2026-12-12"), points: points) == 84)
+        #expect(GoalMath.goalStart(nil, startedAt: day("2026-12-21"), points: points) == nil)
+    }
+
+    @Test func aStartlessGoalsStartIsWorkedOutOnEveryReadSoItCorrectsItself() {
+        let set = day("2026-12-12")
+        let later = [point("2026-12-20", 86)]
+        #expect(GoalMath.progress(startValue: nil, targetValue: 80, targetDate: nil, startedAt: set, points: later,
+                                  now: now, calendar: melbourne).start == 86)
+        let withEarlier = [point("2026-12-14", 87)] + later
+        #expect(GoalMath.progress(startValue: nil, targetValue: 80, targetDate: nil, startedAt: set, points: withEarlier,
+                                  now: now, calendar: melbourne).start == 87)
+        #expect(GoalMath.goalStart(nil, startedAt: set, points: [point("2026-12-14", 86.5)] + later) == 86.5)
+        #expect(GoalMath.goalStart(nil, startedAt: set, points: later) == 86)
     }
 
     @Test func aReadingImportedLaterTimedBeforeTheGoalNeverFlipsItsDirection() {
@@ -210,6 +263,27 @@ struct GoalProgressTests {
                                   now: now, calendar: melbourne)
         #expect(p.current == 99.2)
         #expect(p.percent == 89)
+    }
+
+    @Test func onlyAnAchievedGoalSaysAchieved() {
+        let reached = GoalMath.progress(startValue: 84, targetValue: 80, targetDate: "2027-04-01", startedAt: day("2026-12-01"),
+                                        points: [point("2026-12-27", 79.8)], now: now, calendar: melbourne)
+        #expect(GoalMath.paceText(reached, metric: "weight_kg", targetDate: "2027-04-01", status: .achieved) == "Achieved")
+        #expect(GoalMath.paceText(reached, metric: "weight_kg", targetDate: "2027-04-01", status: .active) == "Target reached")
+        #expect(GoalMath.paceText(reached, metric: "weight_kg", targetDate: "2027-04-01", status: .dropped) == "Dropped")
+        let behind = GoalMath.progress(startValue: 88, targetValue: 80, targetDate: "2027-01-31", startedAt: day("2026-12-01"),
+                                       points: [point("2026-12-01", 88), point("2026-12-28", 87.5)], now: now, calendar: melbourne)
+        #expect(GoalMath.paceText(behind, metric: "weight_kg", targetDate: "2027-01-31", status: .dropped) == "Dropped")
+        #expect(GoalMath.rowText(behind, metric: "weight_kg", targetDate: "2027-01-31", status: .dropped) == "Dropped")
+    }
+
+    @Test func theListCardSaysWhichWayAndHowFast() {
+        let points = [point("2026-12-01", 88), point("2026-12-07", 87), point("2026-12-14", 86), point("2026-12-21", 85), point("2026-12-28", 84)]
+        let p = GoalMath.progress(startValue: 88, targetValue: 80, targetDate: "2027-04-01", startedAt: day("2026-12-01"),
+                                  points: points, now: now, calendar: melbourne)
+        let text = GoalMath.rowText(p, metric: "weight_kg", targetDate: "2027-04-01", status: .active)
+        #expect(text.hasPrefix("On pace for 2027-04-01 · projected 2027-01-2"))
+        #expect(text.contains(" · down 1") && text.hasSuffix(" kg a week"))
     }
 
     @Test func aReachedGoalShowsAsAchieved() {

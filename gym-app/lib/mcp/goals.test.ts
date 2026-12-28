@@ -76,6 +76,40 @@ describe('workouts per week', () => {
   })
 })
 
+describe('workouts per week goals', () => {
+  // Thursday 17 Dec, a goal set midweek. Week points are dated at their
+  // Sunday, so they must never define the start.
+  const set = day('2026-12-17', 12)
+  const dates = ['2026-12-08', '2026-12-10', '2026-12-12', '2026-12-15', '2026-12-16'].map(d => day(d).toISOString())
+
+  it('a new goal starts from the workouts in the last 7 days, 0 when there are none', () => {
+    expect(logic.workoutsInWeekTo(dates, set)).toBe(3) // 12, 15 and 16 Dec
+    expect(logic.newGoalStart('workouts_per_week', [], dates, set)).toBe(3)
+    expect(logic.newGoalStart('workouts_per_week', [], [], set)).toBe(0)
+  })
+
+  it('other goals start from the latest reading, or nothing', () => {
+    const pts = [{ date: day('2026-12-01'), value: 88 }, { date: day('2026-12-10'), value: 87.25 }]
+    expect(logic.newGoalStart('weight_kg', pts, [], set)).toBe(87.3)
+    expect(logic.newGoalStart('weight_kg', [], [], set)).toBeNull()
+  })
+
+  it('a weekly goal saved without a start counts the 7 days to when it was set', () => {
+    const now = day('2026-12-24', 12)
+    const all = [...dates, ...['2026-12-18', '2026-12-21', '2026-12-22', '2026-12-23'].map(d => day(d).toISOString())]
+    const start = logic.weeklyGoalStart(null, set, all)
+    expect(start).toBe(3)
+    expect(logic.weeklyGoalStart(2, set, all)).toBe(2)
+    const p = logic.goalProgress({
+      startValue: start, targetValue: 5, targetDate: null, startedAt: set,
+      points: logic.workoutsPerWeekSeries(all, now, TZ), now, tz: TZ,
+    })
+    expect(p.start).toBe(3)
+    expect(p.current).toBe(4) // 18, 21, 22 and 23 Dec
+    expect(p.percent).toBe(50)
+  })
+})
+
 describe('goal progress', () => {
   const now = day('2026-12-28', 12)
 
@@ -163,9 +197,22 @@ describe('goal progress', () => {
     ]
     const p = logic.goalProgress({ startValue: null, targetValue: 80, targetDate: null, startedAt: day('2026-12-12'), points, now, tz: TZ })
     expect(p.start).toBe(86)
-    expect(logic.frozenStart(null, day('2026-12-12'), points)).toBe(86)
-    expect(logic.frozenStart(84, day('2026-12-12'), points)).toBe(84)
-    expect(logic.frozenStart(null, day('2026-12-21'), points)).toBeNull()
+    expect(logic.goalStart(null, day('2026-12-12'), points)).toBe(86)
+    expect(logic.goalStart(84, day('2026-12-12'), points)).toBe(84)
+    expect(logic.goalStart(null, day('2026-12-21'), points)).toBeNull()
+  })
+
+  it('a startless goal\'s start is worked out on every read, so it corrects itself', () => {
+    // Nothing saved: an earlier reading that is still after the goal (a late
+    // Apple Health import, or a backdated log) becomes the start.
+    const set = day('2026-12-12')
+    const later = [{ date: day('2026-12-20'), value: 86 }]
+    expect(logic.goalProgress({ startValue: null, targetValue: 80, targetDate: null, startedAt: set, points: later, now, tz: TZ }).start).toBe(86)
+    const withEarlier = [{ date: day('2026-12-14'), value: 87 }, ...later]
+    expect(logic.goalProgress({ startValue: null, targetValue: 80, targetDate: null, startedAt: set, points: withEarlier, now, tz: TZ }).start).toBe(87)
+    // Correcting or deleting the reading that was the start moves it too.
+    expect(logic.goalStart(null, set, [{ date: day('2026-12-14'), value: 86.5 }, ...later])).toBe(86.5)
+    expect(logic.goalStart(null, set, later)).toBe(86)
   })
 
   it('a reading imported later, timed before the goal, never flips its direction', () => {

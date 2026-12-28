@@ -295,7 +295,7 @@ export class GymTools {
     if (inserts.length) await this.repo.addEntries(target.id, inserts)
     const updated = (await this.repo.getWorkout(target.id)) ?? target
     const label = logic.friendlyDate(new Date(updated.date), tz, now)
-    const where = label.startsWith('Today') ? `today's workout ${label.slice(5)}` : `the workout on ${label}`
+    const where = label.startsWith('Today') ? `today's workout${label.slice(5)}` : `the workout on ${label}`
     return ok(`Added to ${where}: ${said.join('; ')}. It now has ${this.entriesText(updated)}.\n${this.listing(updated, tz, now).split('\n')[1]}`, {
       workoutId: updated.id, date: logic.isoDate(logic.localDate(new Date(updated.date), tz)), addedToExisting: true,
       workout: this.workoutData(updated, tz),
@@ -496,8 +496,8 @@ export class GymTools {
       kind, value, ...(day.when ? { measured_at: day.when.toISOString() } : {}), note: input.note?.trim() || null,
     })
     const label = logic.metricLabel(kind).toLowerCase()
-    const when = logic.friendlyDate(new Date(row.measured_at), tz, this.now())
-    return ok(`Saved ${label} ${logic.fmtValue(value, kind)} for ${when.charAt(0).toLowerCase()}${when.slice(1)}.\n  id: measurement ${row.id}`, this.measurementData(row, tz))
+    const when = logic.friendlyDateInSentence(new Date(row.measured_at), tz, this.now())
+    return ok(`Saved ${label} ${logic.fmtValue(value, kind)} for ${when}.\n  id: measurement ${row.id}`, this.measurementData(row, tz))
   }
 
   async measurements(input: { kind?: string; days?: number; limit?: number }, timezone?: string): Promise<ToolResult> {
@@ -521,7 +521,7 @@ export class GymTools {
     const tz = this.zone(timezone)
     const m = await this.repo.getMeasurement(String(measurementId ?? ''))
     if (!m || m.user_id !== this.repo.userId) return problem("Couldn't find that measurement. Use measurements to get its id.")
-    const what = `${logic.metricLabel(m.kind)} ${logic.fmtValue(Number(m.value), m.kind)} from ${logic.friendlyDate(new Date(m.measured_at), tz, this.now()).toLowerCase()}`
+    const what = `${logic.metricLabel(m.kind)} ${logic.fmtValue(Number(m.value), m.kind)} from ${logic.friendlyDateInSentence(new Date(m.measured_at), tz, this.now())}`
     if (m.source === 'apple_health') {
       if (!(await this.repo.hideMeasurement(m.id))) return problem("Couldn't find that measurement. Use measurements to get its id.")
       return ok(`Deleted ${what}. It came from Apple Health: Gym won't import it again, but it's still in the Health app.`, { measurementId: m.id, deleted: true })
@@ -550,8 +550,8 @@ export class GymTools {
     if (!Object.keys(patch).length) return problem('Nothing to change. Give a new value, date or note.')
     const row = await this.repo.updateMeasurement(m.id, patch)
     if (!row) return problem("Couldn't find that measurement. Use measurements to get its id.")
-    const when = logic.friendlyDate(new Date(row.measured_at), tz, this.now())
-    return ok(`Changed. ${logic.metricLabel(row.kind)} ${logic.fmtValue(Number(row.value), row.kind)} for ${when.charAt(0).toLowerCase()}${when.slice(1)}.\n  id: measurement ${row.id}`, this.measurementData(row, tz))
+    const when = logic.friendlyDateInSentence(new Date(row.measured_at), tz, this.now())
+    return ok(`Changed. ${logic.metricLabel(row.kind)} ${logic.fmtValue(Number(row.value), row.kind)} for ${when}.\n  id: measurement ${row.id}`, this.measurementData(row, tz))
   }
 
   private metricOf(text: string): string {
@@ -569,29 +569,42 @@ export class GymTools {
     return { ids: [...new Set([exerciseId, ...family.map(e => e.id)])], name: shown?.name ?? null }
   }
 
-  /** The metric's history, oldest first, and the exercise name for 1RM goals. */
-  private async series(metric: string, exerciseId: string | null, tz: string): Promise<{ points: logic.Point[]; exerciseName: string | null }> {
+  /**
+   * The metric's history, oldest first, and the exercise name for 1RM goals.
+   * Weekly goals also get the workout dates, from 7 days before `since` (when
+   * the goal was set) if that's earlier than the 26 weeks the series shows.
+   */
+  private async series(metric: string, exerciseId: string | null, tz: string, since?: Date): Promise<{
+    points: logic.Point[]; exerciseName: string | null; workoutDates: string[]
+  }> {
     if (metric === logic.ONE_REP_MAX && exerciseId) {
       const { ids, name } = await this.exerciseFamily(exerciseId)
       const sets = (await Promise.all(ids.map(id => this.repo.exerciseHistory(id)))).flat()
-      return { points: logic.oneRepMaxSeries(sets, tz), exerciseName: name }
+      return { points: logic.oneRepMaxSeries(sets, tz), exerciseName: name, workoutDates: [] }
     }
     if (metric === logic.WORKOUTS_PER_WEEK) {
       const now = this.now()
-      const rows = await this.repo.workoutsBetween(new Date(now.getTime() - 26 * 7 * 86_400_000), new Date(now.getTime() + 86_400_000))
-      return { points: logic.workoutsPerWeekSeries(rows.map(r => r.date), now, tz), exerciseName: null }
+      const window = now.getTime() - 26 * 7 * 86_400_000
+      const from = Math.min(window, since ? since.getTime() - 7 * 86_400_000 : window)
+      const rows = await this.repo.workoutsBetween(new Date(from), new Date(now.getTime() + 86_400_000))
+      const dates = rows.map(r => r.date)
+      return {
+        points: logic.workoutsPerWeekSeries(dates.filter(d => new Date(d).getTime() >= window), now, tz),
+        exerciseName: null, workoutDates: dates,
+      }
     }
     // Newest first: the server returns at most 1000 rows, and these are the ones progress needs.
     const rows = await this.repo.measurements({ kind: metric, limit: 1000 })
     return {
       points: rows.map(m => ({ date: new Date(m.measured_at), value: Number(m.value) })).reverse(),
-      exerciseName: null,
+      exerciseName: null, workoutDates: [],
     }
   }
 
   private targetIssues(metric: string, target: number): string[] {
     if (!Number.isFinite(target)) return ['the target must be a number']
-    if (metric === logic.ONE_REP_MAX) return target > 0 && target <= 1000 ? [] : ['a 1RM target must be between 1 and 1000 kg']
+    const maxKg = logic.LIMITS.weight[1]
+    if (metric === logic.ONE_REP_MAX) return target > 0 && target <= maxKg ? [] : [`a 1RM target must be between 1 and ${maxKg} kg`]
     if (metric === logic.WORKOUTS_PER_WEEK) return target >= 1 && target <= 14 ? [] : ['workouts per week must be between 1 and 14']
     return logic.measurementIssues(metric, target).map(i => `target ${i}`)
   }
@@ -619,15 +632,6 @@ export class GymTools {
       if (g.exercise_id && !names.has(g.exercise_id)) names.set(g.exercise_id, (await this.exerciseFamily(g.exercise_id)).name)
     }
     return (g: GoalRow) => (g.exercise_id ? names.get(g.exercise_id) ?? null : null)
-  }
-
-  /** Saves a startless goal's start the first time a reading exists for it, so later imports can't move it. */
-  private async freezeStart(g: GoalRow, points: logic.Point[]) {
-    if (g.start_value !== null) return
-    const start = logic.frozenStart(null, new Date(g.started_at), points)
-    if (start === null) return
-    const saved = await this.repo.updateGoal(g.id, { start_value: start })
-    g.start_value = saved?.start_value ?? start
   }
 
   /** Another active goal on the same metric. For 1RM goals the whole exercise family counts: a built-in and the person's edited copy are one lift. */
@@ -678,20 +682,21 @@ export class GymTools {
       return problem(`Not saved. There's already an active goal for this: ${this.goalLine(existing, names(existing))} Use update_goal to change it.`)
     }
 
-    const { points, exerciseName } = await this.series(metric, exerciseId, tz)
+    const { points, exerciseName, workoutDates } = await this.series(metric, exerciseId, tz)
     let start: number | null = null
     if (input.start !== undefined && input.start !== null) {
       start = Number(input.start)
       const startIssues = metric === logic.ONE_REP_MAX || metric === logic.WORKOUTS_PER_WEEK ? (Number.isFinite(start) && start >= 0 ? [] : ['start must be 0 or more']) : logic.measurementIssues(metric, start)
       if (startIssues.length) return problem(`Not saved. ${startIssues.join('; ')}.`)
-    } else if (points.length) {
-      start = logic.round1(points[points.length - 1].value)
+    } else {
+      // Saved once, now. A goal with nothing on record works its start out on every read.
+      start = logic.newGoalStart(metric, points, workoutDates, this.now())
     }
     const row = await this.repo.insertGoal({
       metric, exercise_id: exerciseId, start_value: start, target_value: target, target_date: date.date, note: input.note?.trim() || null,
     })
     const startText = start === null
-      ? ` No ${logic.metricLabel(metric, exerciseName).toLowerCase()} on record yet, so it starts from the first one logged.`
+      ? ` No ${metric === logic.ONE_REP_MAX ? logic.metricLabel(metric, exerciseName) : logic.metricLabel(metric).toLowerCase()} on record yet, so it starts from the first one logged after now.`
       : ''
     return ok(`Saved the goal. ${this.goalLine(row, exerciseName)}${startText}`, { goal: this.goalData(row, exerciseName, tz) })
   }
@@ -767,6 +772,11 @@ export class GymTools {
 
   private progressText(label: string, metric: string, p: logic.GoalProgress, targetDate: string | null, status: GoalStatus) {
     const fmt = (v: number) => logic.fmtValue(v, metric)
+    if (status === 'dropped') {
+      return p.current === null
+        ? `${label}: target ${fmt(p.target)}${targetDate ? ` by ${targetDate}` : ''}. Dropped.`
+        : `${label}: ${fmt(p.start ?? p.current)} → ${fmt(p.current)} of ${fmt(p.target)} (${p.percent}%). Dropped.`
+    }
     if (p.current === null) {
       const how = metric === logic.ONE_REP_MAX ? 'Log a workout with this exercise' : metric === logic.WORKOUTS_PER_WEEK ? 'Log a workout' : 'Log one with log_measurement, or import from Apple Health in the app'
       return `${label}: nothing logged yet; target ${fmt(p.target)}${targetDate ? ` by ${targetDate}` : ''}. ${how}.`
@@ -814,11 +824,13 @@ export class GymTools {
     const out = []
     const lines = []
     for (const g of goals) {
-      const { points, exerciseName } = await this.series(g.metric, g.exercise_id, tz)
       const startedAt = new Date(g.started_at)
-      await this.freezeStart(g, points)
+      const { points, exerciseName, workoutDates } = await this.series(g.metric, g.exercise_id, tz, startedAt)
+      // Read only: a goal saved without a start works it out here every time.
+      const saved = g.start_value === null ? null : Number(g.start_value)
       const p = logic.goalProgress({
-        startValue: g.start_value === null ? null : Number(g.start_value), targetValue: Number(g.target_value),
+        startValue: g.metric === logic.WORKOUTS_PER_WEEK ? logic.weeklyGoalStart(saved, startedAt, workoutDates) : saved,
+        targetValue: Number(g.target_value),
         targetDate: g.target_date, startedAt, points, now, tz,
       })
       const label = logic.metricLabel(g.metric, exerciseName)
