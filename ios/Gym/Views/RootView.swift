@@ -76,6 +76,7 @@ struct MainTabs: View {
         TabView {
             screen { HomeView() }.tabItem { Label("Home", systemImage: "house") }
             screen { ProgressScreen() }.tabItem { Label("Progress", systemImage: "chart.xyaxis.line") }
+            screen { GoalsView() }.tabItem { Label("Goals", systemImage: "target") }
             screen { ExercisesView() }.tabItem { Label("Exercises", systemImage: "dumbbell") }
             screen { CoachView() }.tabItem { Label("Coach", systemImage: "waveform") }
         }

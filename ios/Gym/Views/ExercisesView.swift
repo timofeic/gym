@@ -40,14 +40,21 @@ struct ExercisesView: View {
         }
         .refreshable { await model.reload(.categories) }
         .sheet(item: $editing) { ExerciseEditor(mode: $0) }
-        .confirmationDialog("Delete \(toDelete?.name ?? "")?", isPresented: .init(
-            get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), titleVisibility: .visible
-        ) {
+        // An alert naming the exercise, not a confirmation dialog that
+        // points at some other part of the list.
+        .alert("Delete \(toDelete?.name ?? "")?", isPresented: .init(
+            get: { toDelete != nil }, set: { if !$0 { toDelete = nil } }), presenting: toDelete
+        ) { ex in
             Button("Delete", role: .destructive) {
-                guard let ex = toDelete else { return }
                 Task { await model.change(.exercises) { try await model.store.deleteExercise(ex) } }
             }
+            .accessibilityIdentifier("confirmDeleteExercise")
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This can't be undone.")
         }
+        // Exercises change through Claude too.
+        .onAppear { Task { await model.reload(.categories) } }
     }
 }
 

@@ -73,13 +73,15 @@ export function supabaseUserStore(url: string, serviceRoleKey: string): UserStor
       return this.findById(userId)
     },
     async deleteUser(userId) {
-      // Workouts (and their sets) first, then the person's own exercises, so
-      // nothing still points at an exercise when it goes. Built-in exercises
-      // (user_id null) are never touched. Sessions and linked accounts go with
-      // the user row (on delete cascade).
+      // Workouts (and their sets) and goals first, then the person's own
+      // exercises, so nothing still points at an exercise when it goes (the
+      // database refuses to delete an exercise a goal uses). Built-in
+      // exercises (user_id null) are never touched. Body measurements,
+      // sessions and linked accounts go with the user row (on delete cascade).
       const app = db.schema('public')
       const steps = [
         () => app.from('workouts').delete().eq('user_id', userId),
+        () => app.from('goals').delete().eq('user_id', userId),
         () => app.from('exercises').delete().eq('user_id', userId),
         () => db.from('users').delete().eq('id', userId),
       ]

@@ -59,23 +59,41 @@ struct GymStore: Sendable {
     }
 
     enum DeleteError: ExplainedError {
-        case usedInWorkouts
+        case usedInWorkouts, usedInGoals
         var title: String { "Can't delete this exercise" }
-        var errorDescription: String? { "This exercise is in past workouts, so it can't be deleted." }
+        var errorDescription: String? {
+            switch self {
+            case .usedInWorkouts: "This exercise is in past workouts, so it can't be deleted."
+            case .usedInGoals: "This exercise has a 1RM goal. Delete that goal first, on the Goals tab."
+            }
+        }
     }
 
+    /// Deletes a custom exercise. One a goal uses isn't deleted (the database
+    /// refuses too), so a goal never disappears with its exercise.
     func deleteExercise(_ exercise: Exercise) async throws {
+        try await refuseIfInWorkouts(exercise)
+        if exercise.parentExerciseId == nil {
+            struct GoalRef: Decodable { let id: UUID }
+            let goals: [GoalRef] = try await db.from("goals").select("id")
+                .eq("exercise_id", value: exercise.id).limit(1).execute().value
+            if !goals.isEmpty { throw DeleteError.usedInGoals }
+        }
+        try await db.from("exercises").delete().eq("id", value: exercise.id).execute()
+    }
+
+    /// Deleting an edited copy brings back the built-in it came from. Goals on
+    /// the copy move to the built-in (a trigger in the database does it).
+    func resetToDefault(_ exercise: Exercise) async throws {
+        guard exercise.parentExerciseId != nil else { return }
+        try await deleteExercise(exercise)
+    }
+
+    private func refuseIfInWorkouts(_ exercise: Exercise) async throws {
         struct Ref: Decodable { let workout_id: UUID }
         let uses: [Ref] = try await db.from("workout_exercises").select("workout_id")
             .eq("exercise_id", value: exercise.id).limit(1).execute().value
         if !uses.isEmpty { throw DeleteError.usedInWorkouts }
-        try await db.from("exercises").delete().eq("id", value: exercise.id).execute()
-    }
-
-    /// Deleting an edited copy brings back the built-in it came from.
-    func resetToDefault(_ exercise: Exercise) async throws {
-        guard exercise.parentExerciseId != nil else { return }
-        try await deleteExercise(exercise)
     }
 
     func addCategory(_ name: String) async throws {
@@ -177,5 +195,109 @@ struct GymStore: Sendable {
             EntryRow(workout_id: workoutId, exercise_id: $0.exerciseId, sets: $0.sets, reps: $0.reps, weight: $0.weight)
         }
         try await db.from("workout_exercises").insert(rows).execute()
+    }
+
+    // MARK: Goals and body measurements
+
+    func goals() async throws -> [Goal] {
+        try await db.from("goals").select().order("created_at").execute().value
+    }
+
+    /// The newest readings, returned oldest first. Read newest first, a page
+    /// at a time, because the server returns at most 1000 rows a request:
+    /// asking oldest first with one big limit dropped the newest readings once
+    /// Apple Health had imported more than that. 10,000 is years of daily
+    /// weigh-ins, more than any screen shows.
+    func measurements() async throws -> [BodyMeasurement] {
+        let db = db
+        let newestFirst: [BodyMeasurement] = try await Paging.collect(pageSize: 1000, maxRows: 10_000) { from, to in
+            try await db.from("body_measurements").select("id, kind, value, measured_at, source, source_sample_id, note")
+                .is("deleted_at", value: nil)
+                .order("measured_at", ascending: false).order("id").range(from: from, to: to).execute().value
+        }
+        // Oldest first; readings at the same moment by id, like the connector, so both pick the same latest.
+        return newestFirst.sorted { $0.measuredAt != $1.measuredAt ? $0.measuredAt < $1.measuredAt : $0.id.uuidString < $1.id.uuidString }
+    }
+
+    /// The earliest reading of a kind on or after `since`, asked of the server
+    /// directly so a long history (more than the app pages in) can't move it.
+    func firstMeasurement(kind: String, since: Date) async throws -> BodyMeasurement? {
+        let rows: [BodyMeasurement] = try await db.from("body_measurements")
+            .select("id, kind, value, measured_at, source, source_sample_id, note")
+            .is("deleted_at", value: nil).eq("kind", value: kind).gte("measured_at", value: since)
+            .order("measured_at").order("id").limit(1).execute().value
+        return rows.first
+    }
+
+    /// How many workouts fall after `after` and up to `upTo`. A count, so no row limit applies.
+    func workoutCount(after: Date, upTo: Date) async throws -> Int {
+        try await db.from("workouts").select("id", head: true, count: .exact)
+            .gt("date", value: after).lte("date", value: upTo).execute().count ?? 0
+    }
+
+    /// Every field a goal's editor can change. Nil dates and notes are sent as
+    /// null, so clearing them in the editor clears them in the database.
+    private struct GoalFields: Encodable {
+        let goal: Goal
+        var userId: UUID?
+        var updatedAt: Date?
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(goal.metric, forKey: .metric)
+            try c.encode(goal.exerciseId, forKey: .exercise_id)
+            try c.encode(goal.startValue, forKey: .start_value)
+            try c.encode(goal.targetValue, forKey: .target_value)
+            try c.encode(goal.targetDate, forKey: .target_date)
+            try c.encode(goal.status.rawValue, forKey: .status)
+            try c.encode(goal.note, forKey: .note)
+            try c.encode(goal.achievedAt, forKey: .achieved_at)
+            try c.encodeIfPresent(userId, forKey: .user_id)
+            try c.encodeIfPresent(updatedAt, forKey: .updated_at)
+        }
+        enum CodingKeys: String, CodingKey {
+            case metric, exercise_id, start_value, target_value, target_date, status, note, achieved_at, user_id, updated_at
+        }
+    }
+
+    func addGoal(_ goal: Goal) async throws {
+        try await db.from("goals").insert(GoalFields(goal: goal, userId: userId)).execute()
+    }
+
+    func updateGoal(_ goal: Goal) async throws {
+        try await db.from("goals").update(GoalFields(goal: goal, updatedAt: Date())).eq("id", value: goal.id).execute()
+    }
+
+    func deleteGoal(_ goal: Goal) async throws {
+        try await db.from("goals").delete().eq("id", value: goal.id).execute()
+    }
+
+    /// Deletes a reading. One from Apple Health is hidden instead (deleted_at
+    /// set, row kept), so the next import, which skips sample ids already
+    /// saved, doesn't bring it back.
+    func deleteMeasurement(_ m: BodyMeasurement) async throws {
+        if m.source == HealthImport.source {
+            struct Hide: Encodable { let deleted_at: Date }
+            try await db.from("body_measurements").update(Hide(deleted_at: Date())).eq("id", value: m.id).execute()
+        } else {
+            try await db.from("body_measurements").delete().eq("id", value: m.id).execute()
+        }
+    }
+
+    /// Saves Apple Health readings. A sample already imported is skipped, so
+    /// importing again adds nothing. Returns how many rows were new.
+    @discardableResult
+    func importMeasurements(_ rows: [NewMeasurement]) async throws -> Int {
+        var added = 0
+        var start = 0
+        while start < rows.count {
+            let chunk = Array(rows[start..<min(start + 500, rows.count)])
+            struct Id: Decodable { let id: UUID }
+            let saved: [Id] = try await db.from("body_measurements")
+                .upsert(chunk, onConflict: "user_id,source,source_sample_id", ignoreDuplicates: true)
+                .select("id").execute().value
+            added += saved.count
+            start += 500
+        }
+        return added
     }
 }

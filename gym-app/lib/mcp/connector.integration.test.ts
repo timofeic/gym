@@ -291,9 +291,10 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       const tools = body.result.tools as { name: string; title?: string; annotations: Record<string, unknown> }[]
       const byName = Object.fromEntries(tools.map(t => [t.name, t]))
       expect(Object.keys(byName).sort()).toEqual([
-        'add_category', 'add_exercise', 'change_workout_date', 'delete_workout', 'exercise_history', 'list_categories',
-        'list_exercises', 'log_workout', 'merge_workouts', 'recent_workouts', 'remove_workout_entry', 'suggest_next_weight',
-        'update_exercise', 'update_workout_entry', 'weekly_sets_per_muscle', 'workouts_on_date',
+        'add_category', 'add_exercise', 'change_workout_date', 'delete_goal', 'delete_measurement', 'delete_workout', 'exercise_history',
+        'goal_progress', 'list_categories', 'list_exercises', 'list_goals', 'log_measurement', 'log_workout', 'measurements',
+        'merge_workouts', 'recent_workouts', 'remove_workout_entry', 'set_goal', 'suggest_next_weight',
+        'update_exercise', 'update_goal', 'update_measurement', 'update_workout_entry', 'weekly_sets_per_muscle', 'workouts_on_date',
       ])
       for (const t of tools) {
         expect(t.title, t.name).toBeTruthy()
@@ -302,13 +303,13 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
         expect(typeof t.annotations.destructiveHint, t.name).toBe('boolean')
         expect(t.annotations.openWorldHint, t.name).toBe(false)
       }
-      for (const n of ['list_exercises', 'recent_workouts', 'workouts_on_date', 'exercise_history', 'weekly_sets_per_muscle', 'suggest_next_weight', 'list_categories']) {
+      for (const n of ['list_exercises', 'recent_workouts', 'workouts_on_date', 'exercise_history', 'weekly_sets_per_muscle', 'suggest_next_weight', 'list_categories', 'list_goals', 'measurements', 'goal_progress']) {
         expect(byName[n].annotations.readOnlyHint, n).toBe(true)
       }
-      for (const n of ['log_workout', 'add_exercise', 'add_category']) {
+      for (const n of ['log_workout', 'add_exercise', 'add_category', 'set_goal', 'log_measurement']) {
         expect(byName[n].annotations).toMatchObject({ readOnlyHint: false, destructiveHint: false })
       }
-      for (const n of ['update_exercise', 'update_workout_entry', 'remove_workout_entry', 'change_workout_date', 'delete_workout', 'merge_workouts']) {
+      for (const n of ['update_exercise', 'update_workout_entry', 'remove_workout_entry', 'change_workout_date', 'delete_workout', 'merge_workouts', 'update_goal', 'delete_goal', 'update_measurement', 'delete_measurement']) {
         expect(byName[n].annotations, n).toMatchObject({ readOnlyHint: false, destructiveHint: true })
       }
     })
@@ -353,7 +354,7 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
     it('logs "bench 3 sets of 8 at 60" with a loose name', async () => {
       const r = await call(token, 'log_workout', { entries: [{ exercise: 'bench', sets: 3, reps: 8, weight: 60 }] })
       expect(r.isError).toBe(false)
-      expect(r.text).toMatch(/^Saved a new workout for Today \(\d{4}-\d{2}-\d{2}\): Bench Press, 3 sets of 8 at 60 kg\.\n  ids: workout [0-9a-f-]{36}$/)
+      expect(r.text).toMatch(/^Saved a new workout for today \(\d{4}-\d{2}-\d{2}\): Bench Press, 3 sets of 8 at 60 kg\.\n  ids: workout [0-9a-f-]{36}$/)
       const recent = await call(token, 'recent_workouts', { limit: 1 })
       expect(recent.text).toContain('Bench Press, 3 sets of 8 at 60 kg')
       expect(recent.data.workouts[0].exercises).toEqual([{ entryId: expect.any(String), name: 'Bench Press', sets: 3, reps: 8, weightKg: 60 }])
@@ -487,6 +488,26 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       expect(workouts[0].exercises.map(e => e.name).sort()).toEqual(['Barbell Row', 'Bench Press'])
     })
 
+    it('says "yesterday\'s workout", never "on Yesterday", and refuses future dates', async () => {
+      const first = await call(token, 'log_workout', { date: 'yesterday', entries: [{ exercise: 'bench', sets: 3, reps: 8, weight: 60 }] })
+      expect(first.isError).toBe(false)
+      expect(first.text).toMatch(/for yesterday \(/)
+      const more = await call(token, 'log_workout', { date: 'yesterday', entries: [{ exercise: 'barbell row', sets: 3, reps: 10, weight: 50 }] })
+      expect(more.text).toMatch(/^Added to yesterday's workout \(\d{4}-\d{2}-\d{2}\)/)
+      const on = await call(token, 'workouts_on_date', { date: 'yesterday' })
+      expect(on.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b/)
+      const none = await call(token, 'workouts_on_date', { date: '2020-01-01' })
+      expect(none.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b/)
+      const future = await call(token, 'log_workout', { date: '2999-01-01', entries: [{ exercise: 'bench', sets: 3, reps: 8, weight: 60 }] })
+      expect(future.isError).toBe(true)
+      expect(future.text).toMatch(/hasn't happened yet/)
+      const wid = more.data.workoutId as string
+      const moved = await call(token, 'change_workout_date', { workout_id: wid, date: 'today' })
+      expect(moved.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b/)
+      const del = await call(token, 'delete_workout', { workout_id: wid })
+      expect(del.text).not.toMatch(/\bon (Today|Yesterday|today|yesterday)\b|\b(Today|Yesterday)\b/)
+    })
+
     it('one more set of the same thing at the same weight adds a set', async () => {
       const r = await call(token, 'log_workout', { entries: [{ exercise: 'bench press', sets: 1, reps: 8, weight: 60 }] })
       expect(r.isError).toBe(false)
@@ -588,6 +609,284 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       const [w] = r.data.workouts
       expect(r.text).toContain(w.id)
       expect(r.text).toContain(w.exercises[0].entryId)
+    })
+  })
+
+  describe('goals and body measurements', () => {
+    let hana: { id: string }
+    let token: string
+    const admin = () => createClient(env!.API_URL, env!.SERVICE_ROLE_KEY, { auth: { persistSession: false } })
+    const todayIso = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ }).format(new Date())
+
+    beforeAll(async () => {
+      hana = await newUser('hana')
+      token = (await connect(hana.id)).access_token
+    })
+
+    it('logs a measurement for today, with loose kind names', async () => {
+      const w = await call(token, 'log_measurement', { kind: 'weight', value: 84.2 })
+      expect(w.isError).toBe(false)
+      expect(w.data).toMatchObject({ kind: 'weight_kg', value: 84.2, date: todayIso(), source: 'manual' })
+      expect(w.text).toMatch(/^Saved body weight 84.2 kg for today/)
+      const bf = await call(token, 'log_measurement', { kind: 'body fat', value: 18.5 })
+      expect(bf.data).toMatchObject({ kind: 'body_fat_pct', value: 18.5 })
+      const list = await call(token, 'measurements', {})
+      expect(list.data.measurements.map((m: { kind: string }) => m.kind).sort()).toEqual(['body_fat_pct', 'weight_kg'])
+      expect(list.text).toContain('84.2 kg')
+      expect(list.text).toContain(w.data.id)
+      const onlyWeight = await call(token, 'measurements', { kind: 'Weight' })
+      expect(onlyWeight.data.measurements).toHaveLength(1)
+    })
+
+    it('refuses unbelievable measurements and saves nothing', async () => {
+      const r = await call(token, 'log_measurement', { kind: 'weight', value: 842 })
+      expect(r.isError).toBe(true)
+      expect(r.text).toMatch(/^Not saved. Weight must be between 20 and 400 kg/)
+      const r2 = await call(token, 'log_measurement', { kind: 'body fat', value: 0.18 })
+      expect(r2.isError).toBe(true)
+      expect((await call(token, 'measurements', { kind: 'weight' })).data.measurements).toHaveLength(1)
+    })
+
+    it('logs a measurement on a past day', async () => {
+      const r = await call(token, 'log_measurement', { kind: 'weight', value: 86, date: '2026-12-01' })
+      expect(r.data.date).toBe('2026-12-01')
+      await call(token, 'log_measurement', { kind: 'weight', value: 85.5, date: '2026-12-08' })
+      expect((await call(token, 'measurements', { kind: 'weight', days: 3650 })).data.measurements).toHaveLength(3)
+    })
+
+    it('sets a body weight goal, starting from the latest weight', async () => {
+      const r = await call(token, 'set_goal', { metric: 'weight', target: 80, target_date: '2027-04-01' })
+      expect(r.isError).toBe(false)
+      expect(r.data.goal).toMatchObject({ metric: 'weight_kg', start: 84.2, target: 80, targetDate: '2027-04-01', status: 'active' })
+      expect(r.text).toContain('Body weight')
+      expect(r.text).toContain('80 kg by 2027-04-01')
+      // The same goal twice is refused, so a retry doesn't make a copy.
+      const again = await call(token, 'set_goal', { metric: 'weight_kg', target: 79 })
+      expect(again.isError).toBe(true)
+      expect(again.text).toContain('update_goal')
+    })
+
+    it('sets a body fat goal with no date', async () => {
+      const r = await call(token, 'set_goal', { metric: 'body fat', target: 10 })
+      expect(r.data.goal).toMatchObject({ metric: 'body_fat_pct', start: 18.5, target: 10, targetDate: null })
+    })
+
+    it('refuses a target date in the past and an unknown exercise', async () => {
+      expect((await call(token, 'set_goal', { metric: 'waist', target: 80, target_date: '2020-01-01' })).isError).toBe(true)
+      expect((await call(token, 'set_goal', { metric: 'exercise_1rm', exercise: 'underwater basket weaving', target: 100 })).isError).toBe(true)
+      expect((await call(token, 'set_goal', { metric: 'exercise_1rm', target: 100 })).isError).toBe(true)
+    })
+
+    it('a bench 1RM goal works out the current 1RM from logged sets, and updates after a new workout', async () => {
+      await call(token, 'log_workout', { entries: [{ exercise: 'bench', sets: 3, reps: 8, weight: 70 }], date: '2026-12-10' })
+      const r = await call(token, 'set_goal', { exercise: 'bench', target: 100, target_date: '2027-06-30' })
+      expect(r.isError).toBe(false)
+      expect(r.data.goal).toMatchObject({ metric: 'exercise_1rm', exercise: 'Bench Press', start: 88.7, target: 100 })
+      await call(token, 'log_workout', { entries: [{ exercise: 'bench press', sets: 3, reps: 5, weight: 85 }] })
+      const p = await call(token, 'goal_progress', { goal_id: r.data.goal.id })
+      expect(p.data.goals[0]).toMatchObject({ current: 99.2, start: 88.7, target: 100, reached: false })
+      expect(p.data.goals[0].points.length).toBe(2)
+      expect(p.text).toContain('Bench Press 1RM (estimated): 88.7 kg → 99.2 kg of 100 kg (93%)')
+      await call(token, 'log_workout', { entries: [{ exercise: 'bench press', sets: 1, reps: 1, weight: 102.5 }] })
+      const after = await call(token, 'goal_progress', { goal_id: r.data.goal.id })
+      expect(after.data.goals[0]).toMatchObject({ current: 102.5, reached: true, percent: 100, pace: 'reached' })
+    })
+
+    it('counts sets of an edited copy of the exercise towards the goal', async () => {
+      await call(token, 'update_exercise', { exercise: 'bench press', weight: 80 }) // makes a personal copy
+      await call(token, 'log_workout', { entries: [{ exercise: 'bench press', sets: 1, reps: 1, weight: 105 }] })
+      const goals = (await call(token, 'list_goals', {})).data.goals as { id: string; metric: string }[]
+      const bench = goals.find(g => g.metric === 'exercise_1rm')!
+      const p = await call(token, 'goal_progress', { goal_id: bench.id })
+      expect(p.data.goals[0].current).toBe(105)
+    })
+
+    it('lists goals and shows progress for all of them', async () => {
+      const list = await call(token, 'list_goals', {})
+      expect(list.data.goals).toHaveLength(3)
+      expect(list.text).toContain('Body weight')
+      expect(list.text).toContain('80 kg by 2027-04-01')
+      for (const g of list.data.goals) expect(list.text).toContain(g.id)
+      const all = await call(token, 'goal_progress', {})
+      const weight = all.data.goals.find((g: { metric: string }) => g.metric === 'weight_kg')
+      // 86 on 1 Dec, 85.5 on 8 Dec, 84.2 today.
+      expect(weight).toMatchObject({ start: 84.2, current: 84.2, target: 80, percent: 0 })
+      expect(weight.points.length).toBeGreaterThanOrEqual(1)
+      expect(['on_pace', 'behind', 'not_moving', 'not_enough_data']).toContain(weight.pace)
+    })
+
+    it('changes a goal, marks one achieved, and deletes one', async () => {
+      const goals = (await call(token, 'list_goals', {})).data.goals as { id: string; metric: string }[]
+      const weight = goals.find(g => g.metric === 'weight_kg')!
+      const fat = goals.find(g => g.metric === 'body_fat_pct')!
+      const u = await call(token, 'update_goal', { goal_id: weight.id, target: 78, target_date: '2027-05-01' })
+      expect(u.isError).toBe(false)
+      expect(u.data.goal).toMatchObject({ target: 78, targetDate: '2027-05-01' })
+      const cleared = await call(token, 'update_goal', { goal_id: weight.id, target_date: 'none' })
+      expect(cleared.data.goal.targetDate).toBeNull()
+      const done = await call(token, 'update_goal', { goal_id: fat.id, status: 'achieved' })
+      expect(done.data.goal.status).toBe('achieved')
+      expect(done.data.goal.achievedAt).toBeTruthy()
+      expect((await call(token, 'list_goals', { status: 'active' })).data.goals.map((g: { id: string }) => g.id)).not.toContain(fat.id)
+      const del = await call(token, 'delete_goal', { goal_id: fat.id })
+      expect(del.isError).toBe(false)
+      expect((await call(token, 'list_goals', {})).data.goals).toHaveLength(2)
+      expect((await call(token, 'delete_goal', { goal_id: fat.id })).isError).toBe(true)
+    })
+
+    it('a goal set with nothing on record shows the same derived start in list_goals and goal_progress', async () => {
+      const ivy = await newUser('ivy')
+      const t = (await connect(ivy.id)).access_token
+      const set = await call(t, 'set_goal', { metric: 'waist', target: 80 })
+      expect(set.text).toContain('no start yet')
+      await call(t, 'log_measurement', { kind: 'waist', value: 90.4 })
+      await call(t, 'log_measurement', { kind: 'waist', value: 89.8 })
+      const list = await call(t, 'list_goals', {})
+      expect(list.text).toContain('start 90.4 cm')
+      expect(list.data.goals[0].start).toBe(90.4)
+      const p = await call(t, 'goal_progress', { goal_id: set.data.goal.id })
+      expect(p.data.goals[0]).toMatchObject({ start: 90.4, current: 89.8 })
+      expect((await call(t, 'update_goal', { goal_id: set.data.goal.id, target: 78 })).text).toContain('start 90.4 cm')
+    })
+
+    it('a startless goal with only older readings falls back to the same latest reading as goal_progress, ties going to the highest id', async () => {
+      const db = admin()
+      const jo = await newUser('jo')
+      const t = (await connect(jo.id)).access_token
+      const set = await call(t, 'set_goal', { metric: 'waist', target: 80 })
+      expect(set.text).toContain('no start yet')
+      const at = new Date(Date.now() - 3 * 86_400_000).toISOString()
+      const lo = '00000000-0000-4000-8000-0000000000c1', hi = '00000000-0000-4000-8000-0000000000d2'
+      const rows = [
+        { id: hi, user_id: jo.id, kind: 'waist_cm', value: 91, measured_at: at, source: 'manual' },
+        { id: lo, user_id: jo.id, kind: 'waist_cm', value: 90, measured_at: at, source: 'manual' },
+      ]
+      expect((await db.from('body_measurements').insert(rows)).error).toBeNull()
+      const list = await call(t, 'list_goals', {})
+      expect(list.data.goals[0].start).toBe(91)
+      const p = await call(t, 'goal_progress', { goal_id: set.data.goal.id })
+      expect(p.data.goals[0]).toMatchObject({ start: 91, current: 91 })
+      expect((await call(t, 'update_goal', { goal_id: set.data.goal.id, target: 78 })).text).toContain('start 91 cm')
+      await db.from('body_measurements').delete().in('id', [lo, hi])
+    })
+
+    it('a saved start outside the range a new start must be in does not block other edits; changing it is still checked', async () => {
+      const db = admin()
+      const kai = await newUser('kai')
+      const t = (await connect(kai.id)).access_token
+      // A start saved automatically: 20 workouts in the 7 days before the goal was set.
+      const ins = await db.from('goals').insert({ user_id: kai.id, metric: 'workouts_per_week', start_value: 20, target_value: 5 }).select('id').single()
+      expect(ins.error).toBeNull()
+      const id = ins.data!.id as string
+      const kept = await call(t, 'update_goal', { goal_id: id, target: 6 })
+      expect(kept.isError).toBe(false)
+      expect(kept.data.goal.start).toBe(20)
+      expect((await call(t, 'update_goal', { goal_id: id, target: 7, start: 20 })).isError).toBe(false) // sent back unchanged
+      const changed = await call(t, 'update_goal', { goal_id: id, start: 21 })
+      expect(changed.isError).toBe(true)
+      expect(changed.text).toMatch(/between 0 and 14/)
+      expect((await call(t, 'update_goal', { goal_id: id, start: 3 })).data.goal.start).toBe(3)
+    })
+
+    it('Apple Health samples (imported by the app) count, and the same sample twice is one row', async () => {
+      const db = admin()
+      const row = { user_id: hana.id, kind: 'weight_kg', value: 83.9, measured_at: new Date().toISOString(), source: 'apple_health', source_sample_id: 'HK-SAMPLE-1' }
+      expect((await db.from('body_measurements').insert(row)).error).toBeNull()
+      const dup = await db.from('body_measurements').insert(row)
+      expect(dup.error?.message).toMatch(/duplicate key/)
+      const up = await db.from('body_measurements').upsert(row, { onConflict: 'user_id,source,source_sample_id', ignoreDuplicates: true })
+      expect(up.error).toBeNull()
+      const list = await call(token, 'measurements', { kind: 'weight' })
+      expect(list.data.measurements.filter((m: { source: string }) => m.source === 'apple_health')).toHaveLength(1)
+      expect(list.text).toContain('Apple Health')
+      const goals = (await call(token, 'list_goals', {})).data.goals as { id: string; metric: string }[]
+      const p = await call(token, 'goal_progress', { goal_id: goals.find(g => g.metric === 'weight_kg')!.id })
+      expect(p.data.goals[0].current).toBe(83.9)
+    })
+
+    it('corrects and deletes measurements; a deleted Apple Health reading stays gone after another import', async () => {
+      const db = admin()
+      const typo = await call(token, 'log_measurement', { kind: 'waist', value: 9 }) // refused: not believable
+      expect(typo.isError).toBe(true)
+      const waist = (await call(token, 'log_measurement', { kind: 'waist', value: 91 })).data
+      const fixed = await call(token, 'update_measurement', { measurement_id: waist.id, value: 89 })
+      expect(fixed.isError).toBe(false)
+      expect(fixed.data).toMatchObject({ id: waist.id, value: 89 })
+      expect((await call(token, 'delete_measurement', { measurement_id: waist.id })).isError).toBe(false)
+      expect((await call(token, 'measurements', { kind: 'waist' })).data.measurements).toEqual([])
+      expect((await db.from('body_measurements').select('id').eq('id', waist.id)).data).toEqual([]) // gone for real
+
+      const hk = { user_id: hana.id, kind: 'body_fat_pct', value: 30, measured_at: new Date().toISOString(), source: 'apple_health', source_sample_id: 'HK-BAD-SCALE' }
+      const id = (await db.from('body_measurements').insert(hk).select('id').single()).data!.id as string
+      const del = await call(token, 'delete_measurement', { measurement_id: id })
+      expect(del.text).toMatch(/Apple Health/)
+      // The app imports the same sample again: still hidden.
+      expect((await db.from('body_measurements').upsert(hk, { onConflict: 'user_id,source,source_sample_id', ignoreDuplicates: true })).error).toBeNull()
+      const bf = (await call(token, 'measurements', { kind: 'body fat' })).data.measurements as { id: string }[]
+      expect(bf.map(m => m.id)).not.toContain(id)
+      expect((await call(token, 'update_measurement', { measurement_id: id, value: 20 })).isError).toBe(true)
+    })
+
+    it('readings at the same moment come back in id order, and the latest is the highest id', async () => {
+      const db = admin()
+      const at = '2026-12-20T00:00:00Z'
+      const lo = '00000000-0000-4000-8000-0000000000a1', hi = '00000000-0000-4000-8000-0000000000b2'
+      const rows = [
+        { id: hi, user_id: hana.id, kind: 'waist_cm', value: 91, measured_at: at, source: 'manual' },
+        { id: lo, user_id: hana.id, kind: 'waist_cm', value: 90, measured_at: at, source: 'manual' },
+      ]
+      expect((await db.from('body_measurements').insert(rows)).error).toBeNull()
+      const list = await call(token, 'measurements', { kind: 'waist' })
+      expect((list.data.measurements as { id: string }[]).map(m => m.id)).toEqual([lo, hi])
+      const g = await call(token, 'set_goal', { metric: 'waist_cm', target: 85 })
+      expect(g.isError).toBe(false)
+      const p = await call(token, 'goal_progress', { goal_id: g.data.goal.id })
+      expect(p.data.goals[0].current).toBe(91)
+      await call(token, 'delete_goal', { goal_id: g.data.goal.id })
+      await db.from('body_measurements').delete().in('id', [lo, hi])
+    })
+
+    it('resetting an edited exercise moves its goal to the built-in; deleting a custom exercise with a goal is refused', async () => {
+      const { accessToken } = await signSupabaseToken({ id: hana.id, email: '', name: null }, env!.JWT_SECRET)
+      const asHana = createClient(env!.API_URL, env!.ANON_KEY, { global: { headers: { Authorization: `Bearer ${accessToken}` } }, auth: { persistSession: false } })
+      const squat = (await asHana.from('exercises').select('id').eq('name', 'Back Squat').eq('is_default', true).single()).data!
+      const copy = (await asHana.from('exercises').insert({ name: 'Back Squat', user_id: hana.id, parent_exercise_id: squat.id, is_default: false, categories: [] }).select('id').single()).data!
+      const g = await call(token, 'set_goal', { exercise: 'back squat', target: 150 })
+      expect(g.data.goal.exerciseId).toBe(copy.id)
+      expect((await call(token, 'set_goal', { metric: 'exercise_1rm', exercise: 'back squat', target: 160 })).isError).toBe(true)
+      expect((await asHana.from('exercises').delete().eq('id', copy.id)).error).toBeNull() // reset to default
+      const moved = (await asHana.from('goals').select('exercise_id, status').eq('id', g.data.goal.id).single()).data!
+      expect(moved).toEqual({ exercise_id: squat.id, status: 'active' })
+
+      const own = (await asHana.from('exercises').insert({ name: 'Zercher hold', user_id: hana.id, is_default: false, categories: [] }).select('id').single()).data!
+      const og = await call(token, 'set_goal', { exercise: 'zercher hold', target: 100 })
+      expect(og.isError).toBe(false)
+      const refused = await asHana.from('exercises').delete().eq('id', own.id)
+      expect(refused.error?.message).toMatch(/has a 1RM goal/)
+      expect((await asHana.from('goals').select('id').eq('id', og.data.goal.id)).data).toHaveLength(1)
+      await call(token, 'delete_goal', { goal_id: og.data.goal.id })
+      await call(token, 'delete_goal', { goal_id: g.data.goal.id })
+      expect((await asHana.from('exercises').delete().eq('id', own.id)).error).toBeNull()
+    })
+
+    it("another person sees none of these goals or measurements, and can't change them", async () => {
+      const ivan = await newUser('ivan')
+      const ivanToken = (await connect(ivan.id)).access_token
+      expect((await call(ivanToken, 'list_goals', {})).data.goals).toEqual([])
+      expect((await call(ivanToken, 'measurements', {})).data.measurements).toEqual([])
+      expect((await call(ivanToken, 'goal_progress', {})).data.goals).toEqual([])
+      const hanaGoal = ((await call(token, 'list_goals', {})).data.goals as { id: string }[])[0]
+      expect((await call(ivanToken, 'update_goal', { goal_id: hanaGoal.id, target: 1 })).isError).toBe(true)
+      expect((await call(ivanToken, 'delete_goal', { goal_id: hanaGoal.id })).isError).toBe(true)
+      expect((await call(ivanToken, 'goal_progress', { goal_id: hanaGoal.id })).isError).toBe(true)
+      // Straight to the database with Ivan's token: row level security hides Hana's rows.
+      const { accessToken } = await signSupabaseToken({ id: ivan.id, email: '', name: null }, env!.JWT_SECRET)
+      const asIvan = createClient(env!.API_URL, env!.ANON_KEY, { global: { headers: { Authorization: `Bearer ${accessToken}` } }, auth: { persistSession: false } })
+      expect((await asIvan.from('goals').select('id')).data).toEqual([])
+      expect((await asIvan.from('body_measurements').select('id')).data).toEqual([])
+      const sneaky = await asIvan.from('body_measurements').insert({ user_id: hana.id, kind: 'weight_kg', value: 50 })
+      expect(sneaky.error).not.toBeNull()
+      expect((await call(token, 'list_goals', {})).data.goals[0].target).not.toBe(1)
     })
   })
 

@@ -129,4 +129,18 @@ describe('summaries', () => {
     ] }
     expect(logic.summariseWorkout(w, 'UTC', now)).toBe('Yesterday (2026-11-13): Bench Press, 3 sets of 8 at 60 kg; Plank, 3 sets of 1.')
   })
+
+  it('one set is "1 set"', () => {
+    expect(logic.describeEntry('Bench Press', 1, 1, 105)).toBe('Bench Press, 1 set of 1 at 105 kg')
+    expect(logic.describeEntry('Bench Press', 2, 5, 80)).toBe('Bench Press, 2 sets of 5 at 80 kg')
+  })
+
+  it('dates inside a sentence keep day names capitalised', () => {
+    const now = new Date('2026-12-28T01:00:00Z') // Monday 28 Dec in Melbourne
+    const tz = 'Australia/Melbourne'
+    expect(logic.friendlyDateInSentence(new Date('2026-12-28T00:00:00Z'), tz, now)).toBe('today (2026-12-28)')
+    expect(logic.friendlyDateInSentence(new Date('2026-12-27T00:00:00Z'), tz, now)).toBe('yesterday (2026-12-27)')
+    expect(logic.friendlyDateInSentence(new Date('2026-12-26T00:00:00Z'), tz, now)).toBe('Saturday (2026-12-26)')
+    expect(logic.friendlyDateInSentence(new Date('2026-12-14T01:00:00Z'), tz, now)).toBe('Monday 14 December (2026-12-14)')
+  })
 })
