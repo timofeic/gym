@@ -1,11 +1,14 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
 import { signSupabaseToken } from '@/lib/native/tokens'
 import type { Exercise, HistoryEntry, WorkoutRow } from './logic'
+import type { Confidence, MealItem, Slot, TargetRow, Targets } from './nutrition'
 
 // Talks to Supabase as one user, with a short-lived token for that user, so row
 // level security limits every query to their own data. Mirrors agent/gym_agent/data.py.
 
 const WORKOUT_SELECT = 'id,user_id,date,workout_exercises(id,exercise_id,sets,reps,weight,exercises(id,name,categories))'
+const MEAL_SELECT = 'id,user_id,eaten_on,eaten_time,slot,dish,description,items,confidence,share_ate,share_of'
+const TARGET_SELECT = 'effective_from,kcal,protein_g,carbs_g,fat_g'
 
 export type Category = { id: string; name: string }
 export type Entry = { exercise_id: string; sets: number; reps: number; weight: number }
@@ -42,6 +45,23 @@ export type MeasurementRow = {
   /** Set when an Apple Health reading is deleted: the row stays so a later import skips it. */
   deleted_at?: string | null
 }
+
+export type MealRow = {
+  id: string
+  user_id: string
+  /** The day on the person's own clock, YYYY-MM-DD. */
+  eaten_on: string
+  /** HH:MM, or HH:MM:SS as the database returns it. */
+  eaten_time: string
+  slot: Slot
+  dish: string
+  description: string | null
+  items: MealItem[]
+  confidence: Confidence | null
+  share_ate: number | null
+  share_of: number | null
+}
+export type NewMeal = Omit<MealRow, 'id' | 'user_id'>
 
 export interface GymRepo {
   userId: string
@@ -85,6 +105,20 @@ export interface GymRepo {
   deleteMeasurement(id: string): Promise<boolean>
   /** Hides an imported reading, keeping its row so importing again doesn't bring it back. */
   hideMeasurement(id: string): Promise<boolean>
+  // Meals and nutrition targets. A meal's items are in its own row, so each
+  // save or change below happens completely or not at all. What was eaten only
+  // ever goes in a request body, never in a filter: filters are part of the
+  // URL, which servers log.
+  /** Earliest first, both days included. */
+  mealsBetween(from: string, to: string): Promise<MealRow[]>
+  getMeal(id: string): Promise<MealRow | null>
+  insertMeal(row: NewMeal): Promise<MealRow>
+  updateMeal(id: string, patch: Partial<NewMeal>): Promise<MealRow | null>
+  deleteMeal(id: string): Promise<boolean>
+  /** Target changes up to this day, newest first. `days` of them are enough to cover that many days, since a day has one at most. */
+  targetsUpTo(date: string, days: number): Promise<TargetRow[]>
+  /** Sets the targets from this day on, replacing any already set for the same day. */
+  saveTargets(from: string, targets: Targets): Promise<TargetRow>
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -256,6 +290,40 @@ export async function supabaseRepo(opts: {
       if (!isUuid(id)) return false
       const rows = must(await db.from('body_measurements').update({ deleted_at: new Date().toISOString() }).eq('id', id).is('deleted_at', null).select('id')) as { id: string }[]
       return rows.length > 0
+    },
+    async mealsBetween(from, to) {
+      return must(
+        await db.from('meals').select(MEAL_SELECT).gte('eaten_on', from).lte('eaten_on', to)
+          .order('eaten_on').order('eaten_time').order('created_at'),
+      ) as unknown as MealRow[]
+    },
+    async getMeal(id) {
+      if (!isUuid(id)) return null
+      return must(await db.from('meals').select(MEAL_SELECT).eq('id', id).maybeSingle()) as unknown as MealRow | null
+    },
+    async insertMeal(row) {
+      return must(await db.from('meals').insert({ ...row, user_id: userId }).select(MEAL_SELECT).single()) as unknown as MealRow
+    },
+    async updateMeal(id, patch) {
+      if (!isUuid(id)) return null
+      const rows = must(await db.from('meals').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', id).select(MEAL_SELECT)) as unknown as MealRow[]
+      return rows[0] ?? null
+    },
+    async deleteMeal(id) {
+      if (!isUuid(id)) return false
+      const rows = must(await db.from('meals').delete().eq('id', id).select('id')) as { id: string }[]
+      return rows.length > 0
+    },
+    async targetsUpTo(date, days) {
+      return must(
+        await db.from('nutrition_targets').select(TARGET_SELECT).lte('effective_from', date).order('effective_from', { ascending: false }).limit(days),
+      ) as unknown as TargetRow[]
+    },
+    async saveTargets(from, targets) {
+      return must(
+        await db.from('nutrition_targets').upsert({ ...targets, user_id: userId, effective_from: from, updated_at: new Date().toISOString() }, { onConflict: 'user_id,effective_from' })
+          .select(TARGET_SELECT).single(),
+      ) as unknown as TargetRow
     },
   }
 }

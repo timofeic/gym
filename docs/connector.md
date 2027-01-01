@@ -80,6 +80,12 @@ Gym app also cancels the keys on our side.
 | `goal_progress` | Start, current, target, percent, 4-week trend, on pace or projected date, and chart points | read only |
 | `update_goal` | Change target, date (`none` clears it), start, note or status (active, achieved, dropped) | write, destructive |
 | `delete_goal` | Delete a goal (measurements and workouts stay) | write, destructive |
+| `log_meal` | One meal: slot, dish, 1 to 30 items with amount, kcal, protein, carbs and fat, confidence, and the share of a bigger dish. At most 5,000 kcal. Not in the future. An exact repeat is refused unless `second_one` is true | write |
+| `meals_on_date` | A day's meals with every item, number, share and id | read only |
+| `update_meal` | Change a meal's day, time, slot, dish, description, items, confidence or share. Same limits as logging | write, destructive |
+| `delete_meal` | Delete a meal | write, destructive |
+| `nutrition_summary` | A day against its targets (eaten, left or over), or 7 days: each against its own targets, the average over logged days, and days with nothing logged | read only |
+| `set_nutrition_targets` | Daily calories (1,200 to 6,000), protein, carbs and fat, from today on. Any can be left out (it stays as it was); `null` takes one off | write, destructive |
 
 **One gym visit is one workout.** `log_workout` adds to the newest workout on
 that day in the person's timezone, so Claude can log each exercise or set as
@@ -107,6 +113,22 @@ end of the target date. Workouts per week counts the last 7 days. The iPhone
 app has the same rules in `GymCore/Goals.swift`, so both show the same numbers.
 Apple Health readings are imported by the iPhone app (source `apple_health`,
 keyed on the HealthKit sample id, so re-importing adds nothing).
+
+**Meals and targets** (design: [goals-and-diet.md](goals-and-diet.md), rules:
+`gym-app/lib/mcp/nutrition.ts`). Claude reads the photo or the words and
+estimates; Gym never gets a photo and calls no AI model. Gym adds up every
+total from the items and ignores any total sent to it. Items hold only what the
+person ate: for one serve of four, Claude sends the one serve, and `share`
+records "1 of 4" (Gym doesn't divide by it). Items read off a label are marked
+`from_label`, kept exactly and never called an estimate; anything else needs a
+confidence. A meal is saved under the day and time on the person's own clock,
+so an 11:30 pm snack stays on its day through clock changes and travel. With no
+time given, it's now for today, and a usual time for that meal on a past day.
+Targets apply from the day they're set; earlier days keep the ones they had.
+Days with nothing logged are left out of averages, never counted as zero. To
+change one item, Claude sends the meal's full list of items. What was eaten is
+only ever sent to the database in a request body, never in a URL, so it stays
+out of the request logs.
 
 Exercises and categories can't be deleted through the connector. The rules are the same as the app
 and the voice coach (`gym-app/lib/mcp/logic.ts` is a port of
@@ -181,9 +203,10 @@ Bearer: the iPhone app's access token from `/api/native/session`.
 
 ## Going live
 
-1. Apply `gym-app/supabase/migrations/20261114_connector_oauth.sql` and
-   `20261228_goals_measurements.sql` (goals, body measurements) to the
-   production Supabase project.
+1. Apply `gym-app/supabase/migrations/20261114_connector_oauth.sql`,
+   `20261228_goals_measurements.sql` (goals, body measurements) and
+   `20270102_meals_nutrition.sql` (meals, nutrition targets) to the production
+   Supabase project, before deploying the code that needs them.
 2. Vercel env: `AUTH_SECRET` (already set) signs the consent form. Optional:
    `AUTH_APPLE_ID` and `AUTH_APPLE_SECRET` to offer Apple (above). Also optional:
    `CONNECTOR_ORIGIN` to pin the issuer to one domain (otherwise it's the host

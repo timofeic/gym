@@ -1,6 +1,7 @@
 import * as logic from './logic'
 import type { Exercise, LocalDate } from './logic'
-import type { Entry, GoalPatch, GoalRow, GoalStatus, GymRepo, MeasurementRow } from './repo'
+import * as food from './nutrition'
+import type { Entry, GoalPatch, GoalRow, GoalStatus, GymRepo, MealRow, MeasurementRow, NewMeal } from './repo'
 
 // What the connector can do. Framework free, so tests call it with a real or
 // fake repo. Mirrors agent/gym_agent/tools.py. Each method returns a short
@@ -22,6 +23,14 @@ function entryIssues(sets: number, reps: number, weight: number) {
 const DAY_NAMES = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday']
 
 export type LogEntryInput = { exercise: string; sets: number; reps: number; weight: number }
+
+export type MealItemInput = food.Totals & { name: string; amount: string; from_label?: boolean }
+export type MealInput = {
+  slot: food.Slot; dish: string; items: MealItemInput[]
+  date?: string; time?: string; description?: string | null; confidence?: food.Confidence | null; share?: food.Share | null
+}
+
+const NO_MEAL = "Couldn't find that meal. Use meals_on_date to get its id."
 
 const METRIC_ALIASES: Record<string, string> = {
   '1rm': logic.ONE_REP_MAX, e1rm: logic.ONE_REP_MAX, one_rep_max: logic.ONE_REP_MAX, '1_rep_max': logic.ONE_REP_MAX,
@@ -897,5 +906,235 @@ export class GymTools {
     if (existing.some(c => c.name.toLowerCase() === clean.toLowerCase())) return ok(`${clean} already exists.`, { name: clean, created: false })
     await this.repo.addCategory(clean)
     return ok(`Added the ${clean} category.`, { name: clean, created: true })
+  }
+
+  // Meals and nutrition targets ------------------------------------------------
+
+  /** Runs a write. If anything breaks, the answer starts with "Not saved" (or changed, deleted), so it's never taken for a success. */
+  private async write(failed: string, run: () => Promise<ToolResult>): Promise<ToolResult> {
+    try {
+      return await run()
+    } catch {
+      return problem(`${failed}. Gym had a problem with its database. Tell the person it didn't work, and check meals_on_date or nutrition_summary before trying again.`)
+    }
+  }
+
+  private today(tz: string) {
+    return logic.isoDate(logic.localDate(this.now(), tz))
+  }
+
+  /** A day that has started, as YYYY-MM-DD. Today when left out. */
+  private pastDay(text: string | undefined, tz: string): { date: string; error?: string } {
+    const today = this.today(tz)
+    if (!text?.trim()) return { date: today }
+    const d = this.resolveDay(text, tz)
+    if (!d) return { date: today, error: `Give the date as year-month-day, like 2026-11-09, or a day name. ${this.dateLine(tz)}` }
+    const date = logic.isoDate(d)
+    return date > today ? { date, error: `That date hasn't happened yet. ${this.dateLine(tz)}` } : { date }
+  }
+
+  /** Checks a time given for a meal. Up to half an hour ahead is fine ("I'm about to have dinner"). */
+  private mealTime(text: string, date: string, tz: string): { time: string; error?: string } {
+    const time = food.parseTime(text)
+    if (!time) return { time: '', error: 'Give the time as 24-hour HH:MM, like 19:30.' }
+    const soon = new Date(this.now().getTime() + 30 * 60_000)
+    // Compared as day then time, so half an hour ahead still works just before midnight.
+    if (`${date} ${time}` > `${logic.isoDate(logic.localDate(soon, tz))} ${logic.localTime(soon, tz)}`) {
+      return { time, error: `It isn't ${time} yet today. If it was last night, the date is yesterday. ${this.dateLine(tz)}` }
+    }
+    return { time }
+  }
+
+  /** "Today (2027-01-02)", "Monday (…)"; "today (…)" for the middle of a sentence. */
+  private dayName(date: string, tz: string, inSentence = false) {
+    const d = logic.parseIsoDate(date)!
+    const noon = logic.zonedTime(d.year, d.month, d.day, tz, 12)
+    return inSentence ? logic.friendlyDateInSentence(noon, tz, this.now()) : logic.friendlyDate(noon, tz, this.now())
+  }
+
+  private cleanItems(items: MealItemInput[]): food.MealItem[] {
+    return items.map(i => ({
+      name: i.name.trim(), amount: i.amount.trim(),
+      kcal: i.kcal, protein_g: i.protein_g, carbs_g: i.carbs_g, fat_g: i.fat_g, from_label: i.from_label === true,
+    }))
+  }
+
+  private shareOf(m: Pick<MealRow, 'share_ate' | 'share_of'>): food.Share | null {
+    return m.share_ate === null || m.share_of === null ? null : { ate: Number(m.share_ate), of: Number(m.share_of) }
+  }
+
+  /** Field names match log_meal's, so a past meal can be logged again as it is. */
+  private mealData(m: MealRow) {
+    return {
+      id: m.id, date: m.eaten_on, time: m.eaten_time.slice(0, 5), slot: m.slot, dish: m.dish, description: m.description,
+      items: m.items, totals: food.totalsOf(m.items), confidence: m.confidence, share: this.shareOf(m),
+    }
+  }
+
+  /** "Lunch: Chicken and rice, 525 kcal, … (estimate, high confidence)." */
+  private mealLine(m: MealRow) {
+    const share = this.shareOf(m)
+    return `${m.slot.charAt(0).toUpperCase()}${m.slot.slice(1)} ${m.eaten_time.slice(0, 5)}: ${m.dish}, ${food.describeNumbers(food.totalsOf(m.items))} (${food.describeSource(m.items, m.confidence)}).${share ? ` Their share of the dish: ${share.ate} of ${share.of}.` : ''}`
+  }
+
+  private mealText(m: MealRow) {
+    const items = m.items.map(i => `  - ${i.name}, ${i.amount}: ${food.describeNumbers(i)}${i.from_label ? ' (from the label)' : ''}`)
+    return [`${this.mealLine(m)}${m.description ? ` Note: ${m.description}` : ''}`, ...items, `  id: meal ${m.id}`].join('\n')
+  }
+
+  /** The day's new total, for after a change. Left out if it can't be read: the change itself has already worked. */
+  private async dayAfter(date: string, tz: string) {
+    try {
+      const [meals, targets] = await Promise.all([this.repo.mealsBetween(date, date), this.repo.targetsUpTo(date, 1)])
+      const day = food.daySummary(date, meals, targets)
+      return `\n${this.dayName(date, tz)} now: ${day.totals ? food.describeAgainst(day.totals, day.targets) : 'nothing logged'}.`
+    } catch {
+      return ''
+    }
+  }
+
+  logMeal(input: MealInput & { secondOne?: boolean }, timezone?: string): Promise<ToolResult> {
+    return this.write('Not saved', async () => {
+      const tz = this.zone(timezone)
+      const day = this.pastDay(input.date, tz)
+      if (day.error) return problem(`Not saved. ${day.error}`)
+      const time = input.time?.trim() ? this.mealTime(input.time, day.date, tz) : { time: this.usualTime(input.slot, day.date, tz) }
+      if (time.error) return problem(`Not saved. ${time.error}`)
+      const items = this.cleanItems(input.items)
+      const meal = { dish: input.dish.trim(), items, confidence: input.confidence ?? null, share: input.share ?? null }
+      const issues = food.mealIssues(meal)
+      if (issues.length) return problem(`Not saved. ${issueText(issues)}.`)
+
+      if (!input.secondOne) {
+        const same = (await this.repo.mealsBetween(day.date, day.date))
+          .find(m => food.isRepeat({ date: day.date, slot: input.slot, dish: meal.dish, items }, { ...m, date: m.eaten_on }))
+        if (same) return problem(`Not saved. This meal is already there for ${this.dayName(day.date, tz, true)}, with the same numbers. Ask if they had it twice; if so, call log_meal again with second_one true.\n${this.mealText(same)}`)
+      }
+      const row = await this.repo.insertMeal({
+        eaten_on: day.date, eaten_time: time.time, slot: input.slot, dish: meal.dish, description: input.description?.trim() || null,
+        items, confidence: meal.confidence, share_ate: meal.share?.ate ?? null, share_of: meal.share?.of ?? null,
+      })
+      return ok(`Saved for ${this.dayName(row.eaten_on, tz, true)}. ${this.mealText(row)}${await this.dayAfter(row.eaten_on, tz)}`, { meal: this.mealData(row) })
+    })
+  }
+
+  /** When no time is given: now for today, and a usual time for that meal on a past day. */
+  private usualTime(slot: food.Slot, date: string, tz: string) {
+    if (date === this.today(tz)) return logic.localTime(this.now(), tz)
+    return { breakfast: '08:00', lunch: '12:30', dinner: '19:00', snack: '16:00' }[slot]
+  }
+
+  async mealsOn(date?: string, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    const day = this.pastDay(date, tz)
+    if (day.error) return problem(day.error)
+    const meals = await this.repo.mealsBetween(day.date, day.date)
+    const name = this.dayName(day.date, tz)
+    const data = { date: day.date, meals: meals.map(m => this.mealData(m)) }
+    if (!meals.length) return ok(`${name}: nothing logged. ${this.dateLine(tz)}`, data)
+    return ok(`${name}:\n${meals.map(m => this.mealText(m)).join('\n')}`, data)
+  }
+
+  updateMeal(input: Partial<MealInput> & { mealId: string }, timezone?: string): Promise<ToolResult> {
+    return this.write('Not changed', async () => {
+      const tz = this.zone(timezone)
+      const old = await this.repo.getMeal(input.mealId)
+      if (!old) return problem(`Not changed. ${NO_MEAL}`)
+      const patch: Partial<NewMeal> = {}
+      if (input.date?.trim()) {
+        const day = this.pastDay(input.date, tz)
+        if (day.error) return problem(`Not changed. ${day.error}`)
+        patch.eaten_on = day.date
+      }
+      if (input.time?.trim()) {
+        const time = this.mealTime(input.time, patch.eaten_on ?? old.eaten_on, tz)
+        if (time.error) return problem(`Not changed. ${time.error}`)
+        patch.eaten_time = time.time
+      }
+      if (input.slot) patch.slot = input.slot
+      if (input.dish !== undefined) patch.dish = input.dish.trim()
+      if (input.description !== undefined) patch.description = input.description?.trim() || null
+      if (input.items) patch.items = this.cleanItems(input.items)
+      if (input.confidence) patch.confidence = input.confidence
+      const oldShare = this.shareOf(old)
+      if (input.share !== undefined && (input.share?.ate !== oldShare?.ate || input.share?.of !== oldShare?.of)) {
+        if (!patch.items) return problem('Not changed. A different share means different numbers: send the items for the new share too.')
+        patch.share_ate = input.share?.ate ?? null
+        patch.share_of = input.share?.of ?? null
+      }
+      if (!Object.keys(patch).length) return problem('Nothing to change.')
+      const merged = { ...old, ...patch }
+      const issues = food.mealIssues({ dish: merged.dish, items: merged.items, confidence: merged.confidence, share: this.shareOf(merged) })
+      if (issues.length) return problem(`Not changed. ${issueText(issues)}.`)
+      const row = await this.repo.updateMeal(old.id, patch)
+      if (!row) return problem(`Not changed. ${NO_MEAL}`)
+      return ok(`Changed, for ${this.dayName(row.eaten_on, tz, true)}. ${this.mealText(row)}${await this.dayAfter(row.eaten_on, tz)}`, { meal: this.mealData(row) })
+    })
+  }
+
+  deleteMeal(mealId: string, timezone?: string): Promise<ToolResult> {
+    return this.write('Not deleted', async () => {
+      const tz = this.zone(timezone)
+      const meal = await this.repo.getMeal(mealId)
+      if (!meal || !(await this.repo.deleteMeal(meal.id))) return problem(`Not deleted. ${NO_MEAL}`)
+      return ok(`Deleted, for ${this.dayName(meal.eaten_on, tz, true)}. ${this.mealLine(meal)}${await this.dayAfter(meal.eaten_on, tz)}`, { mealId: meal.id, deleted: true })
+    })
+  }
+
+  private targetsData(t: food.TargetRow | null) {
+    return t && { kcal: t.kcal, protein_g: t.protein_g, carbs_g: t.carbs_g, fat_g: t.fat_g, from: t.effective_from }
+  }
+
+  /** Changes the targets from today on. Numbers left out stay as they are; null takes one off. */
+  setTargets(input: Partial<food.Targets>, timezone?: string): Promise<ToolResult> {
+    return this.write('Not saved', async () => {
+      const tz = this.zone(timezone)
+      const today = this.today(tz)
+      if (food.NUTRIENTS.every(k => input[k] === undefined)) return problem('Not saved. Give at least one of kcal, protein_g, carbs_g or fat_g.')
+      const old = food.targetOn(await this.repo.targetsUpTo(today, 1), today)
+      const next = Object.fromEntries(food.NUTRIENTS.map(k => [k, input[k] === undefined ? old?.[k] ?? null : input[k]])) as food.Targets
+      const issues = food.targetIssues(next)
+      if (issues.length) return problem(`Not saved. ${issueText(issues)}.`)
+      const row = await this.repo.saveTargets(today, next)
+      return ok(`Saved. Daily targets from today (${today}): ${food.describeNumbers(row) || 'none'}. Earlier days keep the targets they had. They're a guide, not medical advice.`, { targets: this.targetsData(row) })
+    })
+  }
+
+  async nutritionSummary(period: 'day' | 'week' = 'day', date?: string, timezone?: string): Promise<ToolResult> {
+    const tz = this.zone(timezone)
+    const end = this.pastDay(date, tz)
+    if (end.error) return problem(end.error)
+    const today = this.today(tz)
+    const dates = food.lastDays(end.date, period === 'week' ? 7 : 1)
+    const [meals, targets] = await Promise.all([this.repo.mealsBetween(dates[0], end.date), this.repo.targetsUpTo(end.date, dates.length)])
+    const days = dates.map(d => food.daySummary(d, meals.filter(m => m.eaten_on === d), targets))
+    const anyTargets = days.some(d => d.targets)
+    let noTargets = ''
+    if (!anyTargets) {
+      const current = end.date < today ? food.targetOn(await this.repo.targetsUpTo(today, 1), today) : null
+      noTargets = current ? '\nNo targets applied then.' : '\nNo targets set yet.'
+    }
+    const dayData = (d: food.Day) => ({ date: d.date, logged: d.totals !== null, totals: d.totals, targets: this.targetsData(d.targets), left: d.left })
+
+    if (period === 'day') {
+      const d = days[0]
+      const name = this.dayName(d.date, tz)
+      const data = { day: { ...dayData(d), meals: meals.map(m => ({ id: m.id, slot: m.slot, dish: m.dish, totals: food.totalsOf(m.items), confidence: m.confidence })) } }
+      if (!d.totals) return ok(`${name}: Nothing logged.${d.targets ? ` Targets: ${food.describeNumbers(d.targets)}.` : ''}${noTargets}`, data)
+      return ok(`${name}: ${food.describeAgainst(d.totals, d.targets)}.\n${meals.map(m => `- ${this.mealLine(m)}`).join('\n')}${noTargets}`, data)
+    }
+
+    const avg = food.averages(days)
+    const missing = days.length - avg.daysLogged
+    const week = { from: dates[0], to: end.date, days: days.map(dayData), daysLogged: avg.daysLogged, daysNotLogged: missing, average: avg.average, averageLeft: avg.averageLeft }
+    const range = `${dates[0]} to ${end.date}`
+    if (!avg.average || !avg.averageLeft) return ok(`Nothing logged in the 7 days ${range}.${noTargets}`, { week })
+    const lines = days.map(d => `- ${this.dayName(d.date, tz)}: ${d.totals ? `${food.describeAgainst(d.totals, d.targets)}${anyTargets && !d.targets ? ', no target that day' : ''}` : 'nothing logged'}`)
+    const versus = food.describeAverageLeft(avg.averageLeft)
+    return ok([
+      `7 days, ${range}, each against the targets it had:`, ...lines,
+      `Average over the ${avg.daysLogged} day${avg.daysLogged === 1 ? '' : 's'} logged: ${food.describeNumbers(avg.average)}.${versus ? ` Against the targets, on average: ${versus}.` : ''}`,
+      ...(missing ? [`${missing} day${missing === 1 ? ' has' : 's have'} nothing logged. That's unknown, not zero, so the average leaves ${missing === 1 ? 'it' : 'them'} out.`] : []),
+    ].join('\n') + noTargets, { week })
   }
 }

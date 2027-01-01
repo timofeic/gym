@@ -183,6 +183,12 @@ export function localDate(when: Date, tz: string): LocalDate {
   return { year: p.year, month: p.month, day: p.day }
 }
 
+/** The wall clock time in `tz`, like "23:30". */
+export function localTime(when: Date, tz: string): string {
+  const p = partsIn(when, tz)
+  return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`
+}
+
 export function parseIsoDate(s: string): LocalDate | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s.trim())
   if (!m) return null

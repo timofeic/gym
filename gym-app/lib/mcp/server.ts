@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
+import { CONFIDENCES, SLOTS } from './nutrition'
 import type { GymTools, ToolResult } from './tools'
 
 // The MCP server: tool names, descriptions, input schemas and hints. Every
@@ -7,14 +8,19 @@ import type { GymTools, ToolResult } from './tools'
 
 export const SERVER_INFO = { name: 'gym', title: 'Gym', version: '1.0.0' }
 
-const INSTRUCTIONS = `Gym is a workout log. Weights are kilograms.
-Use it to answer questions about the person's own workouts, and to log and fix them.
+const INSTRUCTIONS = `Gym is a workout and meal log. Weights are kilograms.
+Use it to answer questions about the person's own workouts and meals, and to log and fix them.
 One gym visit is one workout. log_workout adds to the person's workout for that day if there is one, so log each exercise or set as they go; don't start a new workout unless they say it's a separate session.
 Before logging, read the entry back in one short sentence. Exercise names can be loose ("bench" for "Bench Press").
 To fix a mistake, get ids from workouts_on_date or recent_workouts, then use update_workout_entry, remove_workout_entry, change_workout_date, merge_workouts or delete_workout. Say what will change and get a yes before removing, deleting or merging.
 Dates are in the person's timezone; tools accept YYYY-MM-DD or day names like "monday" (the most recent one before today).
 Goals: set_goal for a body measurement (weight_kg, body_fat_pct, waist_cm or any other kind), an exercise's estimated 1RM (from logged sets, so no max test is needed), or workouts per week. Turn "by June" into a date yourself. Read the goal back and get a yes before saving. "How am I tracking?" is goal_progress.
-Body measurements: log_measurement for readings the person tells you ("I weighed 84.2 this morning"). Readings from Apple Health (smart scales) arrive through the iPhone app; don't log those again. To fix a wrong reading, get its id from measurements, then update_measurement or delete_measurement (get a yes before deleting).`
+Body measurements: log_measurement for readings the person tells you ("I weighed 84.2 this morning"). Readings from Apple Health (smart scales) arrive through the iPhone app; don't log those again. To fix a wrong reading, get its id from measurements, then update_measurement or delete_measurement (get a yes before deleting).
+Meals: work out each item's amount, kcal, protein, carbs and fat yourself, from the photo or the words, then use log_meal. What the person says beats the photo. Numbers read off a label go in exactly, with from_label; don't call those estimates. Call everything else an estimate and say how sure you are. For a share of a bigger dish, the items hold only what they ate, and share says which part (1 of 4).
+Before saving a meal, read back the dish, day, items with amounts, and the calories, protein, carbs and fat, and get a yes. "Yes, but half the rice" is a yes: correct it and save. Ask a question first only when the answer would change the numbers a lot (what the food is, how much they ate), and one question at a time.
+"Same breakfast as yesterday": find it with meals_on_date, read it back, then log the same numbers for today. To fix or delete a meal, get its id from meals_on_date, name the meal, say what will change and get a yes; if more than one fits, ask which one. Say a meal is saved, changed or deleted only when the tool says so; if it failed, tell them.
+"How am I going today?" or "this week?" is nutrition_summary. A day with nothing logged is unknown, not zero.
+Nutrition targets: for "targets for my goal", use list_goals and measurements, explain the numbers in a sentence or two, and get a yes before set_nutrition_targets. Targets are a guide, not medical advice: say so. If the person mentions pregnancy, an eating disorder or a medical condition, suggest a doctor or dietitian sets them, and don't work out targets or a calorie deficit yourself.`
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
 const ADD = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
@@ -302,6 +308,94 @@ export function createGymServer(tools: GymTools): McpServer {
     inputSchema: { goal_id: goalId },
     annotations: { title: 'Delete a goal', ...CHANGE },
   }, async ({ goal_id }) => reply(await tools.deleteGoal(goal_id)))
+
+  // Meals and nutrition targets ---------------------------------------------
+
+  const grams = z.number().describe('Grams')
+  const mealFields = {
+    slot: z.enum(SLOTS),
+    dish: z.string().max(120).describe('Short name, eg "Lamb curry"'),
+    items: z.array(z.object({
+      name: z.string().max(120),
+      amount: z.string().max(120).describe('What they ate, eg "200 g" or "2 slices"'),
+      kcal: z.number().describe('Calories for that amount (kilojoules ÷ 4.184)'),
+      protein_g: grams, carbs_g: grams, fat_g: grams,
+      from_label: z.boolean().optional().describe('true when the numbers came from a label or the person, unchanged. Leave out for an estimate.'),
+    })).describe('1 to 30 items, holding only what the person ate: for a share of a dish, already cut down to it. Gym adds up the totals.'),
+    time: z.string().optional().describe('24-hour HH:MM, if the person says when'),
+    description: z.string().max(500).nullable().optional(),
+    confidence: z.enum(CONFIDENCES).nullable().optional().describe('How sure the estimate is. Needed unless every item is from a label.'),
+    share: z.object({ ate: z.number(), of: z.number() }).nullable().optional()
+      .describe('Their part of a bigger dish: one of four serves is {ate: 1, of: 4}, half is {ate: 1, of: 2}. A record only: Gym does not divide the items by it.'),
+  }
+  const mealId = z.string().min(1).describe('Meal id from meals_on_date')
+
+  server.registerTool('log_meal', {
+    title: 'Log a meal',
+    description: 'Saves one meal, all of it or nothing. Read it back and get a yes first. At most 5,000 kcal. An exact repeat of a meal already saved that day is not saved unless second_one is true.',
+    inputSchema: {
+      ...mealFields,
+      date: z.string().optional().describe('Leave out for today. Otherwise YYYY-MM-DD, "yesterday" (also for last night) or a day name. Not in the future.'),
+      second_one: z.boolean().optional().describe('true only when the person says they really had the same meal twice'),
+      timezone,
+    },
+    annotations: { title: 'Log a meal', ...ADD },
+  }, async ({ second_one, timezone, ...meal }) => reply(await tools.logMeal({ ...meal, secondOne: second_one }, timezone)))
+
+  server.registerTool('meals_on_date', {
+    title: 'Meals on a date',
+    description: 'Meals eaten on one day, with every item, number, share and id. Use for "what did I have for lunch?", to log the same meal again, and before changing or deleting one.',
+    inputSchema: {
+      date: z.string().optional().describe('Leave out for today. Otherwise YYYY-MM-DD, "yesterday" or a day name.'),
+      timezone,
+    },
+    annotations: { title: 'Meals on a date', ...READ },
+  }, async ({ date, timezone }) => reply(await tools.mealsOn(date, timezone)))
+
+  server.registerTool('update_meal', {
+    title: 'Change a meal',
+    description: 'Changes a logged meal; anything left out stays as it is. To change, add or remove an item, send the full list of items, with the others exactly as meals_on_date gave them. Say what will change and get a yes first.',
+    inputSchema: {
+      meal_id: mealId,
+      ...mealFields,
+      slot: mealFields.slot.optional(),
+      dish: mealFields.dish.optional(),
+      items: mealFields.items.optional(),
+      date: z.string().optional().describe('YYYY-MM-DD, "today", "yesterday" or a day name'),
+      timezone,
+    },
+    annotations: { title: 'Change a meal', ...CHANGE },
+  }, async ({ meal_id, timezone, ...rest }) => reply(await tools.updateMeal({ mealId: meal_id, ...rest }, timezone)))
+
+  server.registerTool('delete_meal', {
+    title: 'Delete a meal',
+    description: 'Deletes one meal. This cannot be undone: name the meal and get a clear yes first.',
+    inputSchema: { meal_id: mealId, timezone },
+    annotations: { title: 'Delete a meal', ...CHANGE },
+  }, async ({ meal_id, timezone }) => reply(await tools.deleteMeal(meal_id, timezone)))
+
+  server.registerTool('nutrition_summary', {
+    title: 'Nutrition summary',
+    description: "Calories, protein, carbs and fat against the targets: one day (meals, totals, what's left or over), or 7 days (each day against its own targets, the average over the days logged, and how many have nothing logged).",
+    inputSchema: {
+      period: z.enum(['day', 'week']).optional().describe('day (default), or week for the 7 days ending on the date'),
+      date: z.string().optional().describe('Leave out for today. Otherwise YYYY-MM-DD, "yesterday" or a day name.'),
+      timezone,
+    },
+    annotations: { title: 'Nutrition summary', ...READ },
+  }, async ({ period, date, timezone }) => reply(await tools.nutritionSummary(period, date, timezone)))
+
+  const targetGrams = z.number().nullable().optional().describe('Grams a day')
+  server.registerTool('set_nutrition_targets', {
+    title: 'Set nutrition targets',
+    description: 'Sets daily targets from today on; earlier days keep the ones they had. Any can be left out: it stays as it was, and null takes it off. Calories must be 1,200 to 6,000. Read them back and get a yes first.',
+    inputSchema: {
+      kcal: z.number().nullable().optional().describe('Calories a day, 1200 to 6000'),
+      protein_g: targetGrams, carbs_g: targetGrams, fat_g: targetGrams,
+      timezone,
+    },
+    annotations: { title: 'Set nutrition targets', ...CHANGE },
+  }, async ({ timezone, ...targets }) => reply(await tools.setTargets(targets, timezone)))
 
   return server
 }

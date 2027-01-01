@@ -594,6 +594,17 @@ describe.skipIf(!env)('meal logging against local Supabase', () => {
       expect(t.text).toMatch(/^Not saved/)
     })
 
+    it('a change that worked is not called a failure because the day total could not be read after it', async () => {
+      const meal = await me.log(dinner)
+      const noTotals: Partial<McpDeps> = {
+        makeRepo: async userId => ({ ...(await supabaseRepo({ ...deps.supabase, userId })), targetsUpTo: async () => { throw new Error('boom') } }),
+      }
+      const r = await me.call('update_meal', { meal_id: meal.id, slot: 'lunch' }, SAT_1PM, noTotals)
+      expect(r.isError).toBe(false)
+      expect(r.text).toMatch(/^Changed/)
+      expect((await me.mealsOn())[0].slot).toBe('lunch')
+    })
+
     it('the database refuses a bad meal or target whoever writes it', async () => {
       const good = { user_id: me.id, eaten_on: '2027-01-02', eaten_time: '12:00', slot: 'lunch', dish: 'Rice', confidence: 'low', items: [{ ...rice, from_label: false }] }
       const withItem = (over: Args) => ({ ...good, items: [good.items[0], { ...good.items[0], ...over }] })
