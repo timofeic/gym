@@ -40,11 +40,17 @@ Built: migration `20261228_goals_measurements.sql`, the connector tools
 
 ## Phase 2: meal logging and macros
 
+Not built yet. Requirements:
+[meal-logging-requirements.md](meal-logging-requirements.md). Acceptance:
+journeys I1 to I17 in [acceptance-journeys.md](acceptance-journeys.md). The
+connector tools ship first, then the iPhone Food screen.
+
 - `meals`: when, slot (breakfast, lunch, dinner, snack), dish name,
   description, items (name, amount, kcal, protein, carbs, fat), totals,
   confidence, plan slot it came from (Phase 3) or off plan.
 - Daily targets for calories and protein/carbs/fat, set by Claude from the
-  person's goals.
+  person's goals. A change applies from that day on; earlier days keep the
+  targets they had.
 - Tools: `log_meal`, `update_meal`, `delete_meal`, `meals_on_date`,
   `nutrition_summary` (day or week vs targets), `set_nutrition_targets`.
 - iPhone: Food screen with today's totals vs targets and the week.
