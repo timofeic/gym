@@ -80,12 +80,12 @@ Gym app also cancels the keys on our side.
 | `goal_progress` | Start, current, target, percent, 4-week trend, on pace or projected date, and chart points | read only |
 | `update_goal` | Change target, date (`none` clears it), start, note or status (active, achieved, dropped) | write, destructive |
 | `delete_goal` | Delete a goal (measurements and workouts stay) | write, destructive |
-| `log_meal` | One meal: slot, dish, 1 to 30 items with amount, kcal, protein, carbs and fat, confidence, and the share of a bigger dish. At most 5,000 kcal. Not in the future. An exact repeat is refused unless `second_one` is true | write |
+| `log_meal` | One meal: slot, dish, 1 to 30 items with amount, kcal, protein, carbs and fat, confidence, and the share of a bigger dish. At most 5,000 kcal, and 1,000 g of protein, carbs or fat in one item. Not in the future. An exact repeat is refused unless `second_one` is true | write |
 | `meals_on_date` | A day's meals with every item, number, share and id | read only |
 | `update_meal` | Change a meal's day, time, slot, dish, description, items, confidence or share. Same limits as logging | write, destructive |
 | `delete_meal` | Delete a meal | write, destructive |
 | `nutrition_summary` | A day against its targets (eaten, left or over), or 7 days: each against its own targets, the average over logged days, and days with nothing logged | read only |
-| `set_nutrition_targets` | Daily calories (1,200 to 6,000), protein, carbs and fat, from today on. Any can be left out (it stays as it was); `null` takes one off | write, destructive |
+| `set_nutrition_targets` | Daily calories (1,200 to 6,000), protein, carbs and fat (up to 1,000 g each), from today on. Any can be left out (it stays as it was); `null` takes one off | write, destructive |
 
 **One gym visit is one workout.** `log_workout` adds to the newest workout on
 that day in the person's timezone, so Claude can log each exercise or set as

@@ -112,13 +112,18 @@ export interface GymRepo {
   /** Earliest first, both days included. */
   mealsBetween(from: string, to: string): Promise<MealRow[]>
   getMeal(id: string): Promise<MealRow | null>
-  insertMeal(row: NewMeal): Promise<MealRow>
+  /** With an id, saves nothing and gives null if a meal already has that id. */
+  insertMeal(row: NewMeal & { id?: string }): Promise<MealRow | null>
   updateMeal(id: string, patch: Partial<NewMeal>): Promise<MealRow | null>
   deleteMeal(id: string): Promise<boolean>
   /** Target changes up to this day, newest first. `days` of them are enough to cover that many days, since a day has one at most. */
   targetsUpTo(date: string, days: number): Promise<TargetRow[]>
-  /** Sets the targets from this day on, replacing any already set for the same day. */
-  saveTargets(from: string, targets: Targets): Promise<TargetRow>
+  /**
+   * Sets the targets from this day on. `targets` is all four, for the first
+   * change of the day; if the day already has a row, only `changes` are written,
+   * so two changes at the same instant can't undo each other.
+   */
+  saveTargets(from: string, targets: Targets, changes: Partial<Targets>): Promise<TargetRow>
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -302,7 +307,8 @@ export async function supabaseRepo(opts: {
       return must(await db.from('meals').select(MEAL_SELECT).eq('id', id).maybeSingle()) as unknown as MealRow | null
     },
     async insertMeal(row) {
-      return must(await db.from('meals').insert({ ...row, user_id: userId }).select(MEAL_SELECT).single()) as unknown as MealRow
+      const rows = must(await db.from('meals').upsert({ ...row, user_id: userId }, { onConflict: 'id', ignoreDuplicates: true }).select(MEAL_SELECT)) as unknown as MealRow[]
+      return rows[0] ?? null
     },
     async updateMeal(id, patch) {
       if (!isUuid(id)) return null
@@ -319,9 +325,14 @@ export async function supabaseRepo(opts: {
         await db.from('nutrition_targets').select(TARGET_SELECT).lte('effective_from', date).order('effective_from', { ascending: false }).limit(days),
       ) as unknown as TargetRow[]
     },
-    async saveTargets(from, targets) {
+    async saveTargets(from, targets, changes) {
+      const added = must(
+        await db.from('nutrition_targets').upsert({ ...targets, user_id: userId, effective_from: from }, { onConflict: 'user_id,effective_from', ignoreDuplicates: true })
+          .select(TARGET_SELECT),
+      ) as unknown as TargetRow[]
+      if (added.length) return added[0]
       return must(
-        await db.from('nutrition_targets').upsert({ ...targets, user_id: userId, effective_from: from, updated_at: new Date().toISOString() }, { onConflict: 'user_id,effective_from' })
+        await db.from('nutrition_targets').update({ ...changes, updated_at: new Date().toISOString() }).eq('user_id', userId).eq('effective_from', from)
           .select(TARGET_SELECT).single(),
       ) as unknown as TargetRow
     },
