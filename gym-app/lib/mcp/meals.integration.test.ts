@@ -121,6 +121,31 @@ async function person(label: string, tz = TZ) {
 type Person = Awaited<ReturnType<typeof person>>
 const admin = () => createClient(env!.API_URL, env!.SERVICE_ROLE_KEY, { auth: { persistSession: false } })
 
+/** Runs the calls in parallel, and holds each one's first `read` until all have read, so they all see the log as it was before any of them wrote. */
+async function atOnce<T>(read: 'mealsBetween' | 'targetsUpTo', calls: ((extra: Partial<McpDeps>) => Promise<T>)[]): Promise<T[]> {
+  let waiting = calls.length
+  let release = () => {}
+  const everyone = new Promise<void>(resolve => { release = resolve })
+  return Promise.all(calls.map(call => {
+    let first = true
+    return call({
+      makeRepo: async userId => {
+        const repo = await supabaseRepo({ ...deps.supabase, userId })
+        const held = async (from: string, to: never) => {
+          const rows = await (repo[read] as (a: string, b: never) => Promise<unknown>)(from, to)
+          if (first) {
+            first = false
+            if (--waiting === 0) release()
+            await everyone
+          }
+          return rows
+        }
+        return { ...repo, [read]: held } as GymRepo
+      },
+    })
+  }))
+}
+
 describe.skipIf(!env)('meal logging against local Supabase', () => {
   let me: Person
 
@@ -258,6 +283,38 @@ describe.skipIf(!env)('meal logging against local Supabase', () => {
   })
 
   describe('repeats (F9) and limits (F10)', () => {
+    it('F9: the same meal sent five times at the same instant is saved once', async () => {
+      const results = await atOnce('mealsBetween', Array.from({ length: 5 }, () => extra => me.call('log_meal', dinner, SAT_1PM, extra)))
+      expect(results.filter(r => !r.isError)).toHaveLength(1)
+      for (const r of results.filter(r => r.isError)) expect(r.text).toMatch(/^Not saved.*already there.*second_one/)
+      expect(await me.mealsOn()).toHaveLength(1)
+      // A second and a third are still fine when the person says so, even at the same instant.
+      const more = await Promise.all([1, 2].map(() => me.call('log_meal', { ...dinner, second_one: true })))
+      expect(more.map(r => r.isError)).toEqual([false, false])
+      expect(await me.mealsOn()).toHaveLength(3)
+    })
+
+    it('F9: different meals at the same instant are all saved', async () => {
+      const results = await atOnce('mealsBetween', [dinner, { ...dinner, slot: 'lunch' }, { ...dinner, dish: 'Leftovers' }, { ...dinner, date: 'yesterday' }]
+        .map(m => extra => me.call('log_meal', m, SAT_1PM, extra)))
+      expect(results.map(r => r.isError)).toEqual([false, false, false, false])
+    })
+
+    it('F9: a meal that was changed or deleted since is not a repeat, and is still saved only once', async () => {
+      for (const undo of [
+        (id: string) => me.call('update_meal', { meal_id: id, dish: `Was ${id}` }),
+        (id: string) => me.call('delete_meal', { meal_id: id }),
+      ]) {
+        const old = await me.log(dinner)
+        expect((await undo(old.id)).isError).toBe(false)
+        const results = await atOnce('mealsBetween', [1, 2, 3].map(() => extra => me.call('log_meal', dinner, SAT_1PM, extra)))
+        expect(results.filter(r => !r.isError)).toHaveLength(1)
+        const now = (await me.mealsOn()).filter(m => m.dish === dinner.dish)
+        expect(now).toHaveLength(1)
+        await me.call('delete_meal', { meal_id: now[0].id })
+      }
+    })
+
     it('asks before saving an exact repeat, and saves it when it really is a second one', async () => {
       await me.log(dinner)
       const again = await me.call('log_meal', { ...dinner, dish: 'chicken  AND rice' })
@@ -277,6 +334,9 @@ describe.skipIf(!env)('meal logging against local Supabase', () => {
       ['a negative number', { items: [chicken, { ...rice, carbs_g: -1 }] }, /Cooked white rice.*negative/],
       ['31 items', { items: Array.from({ length: 31 }, () => ({ ...rice, kcal: 1 })) }, /30/],
       ['over 5,000 kcal', { items: [plate(3000, 1), plate(2001, 1)] }, /5,000/],
+      ['20,000 g of protein', { items: [chicken, { ...rice, protein_g: 20000 }] }, /Cooked white rice.*20,000 g protein.*1,000 g/],
+      ['too many grams of carbs', { items: [{ ...rice, carbs_g: 1000.5 }] }, /Cooked white rice.*carbs.*1,000 g/],
+      ['too many grams of fat', { items: [{ ...rice, fat_g: 1001 }] }, /Cooked white rice.*fat.*1,000 g/],
     ])('refuses %s, says what to fix, and saves nothing', async (_name, bad, says) => {
       const r = await me.call('log_meal', { ...dinner, ...bad })
       expect(r.isError).toBe(true)
@@ -320,6 +380,23 @@ describe.skipIf(!env)('meal logging against local Supabase', () => {
       expect(await me.mealsOn('yesterday')).toHaveLength(1)
     })
 
+    it('F6: moving a meal to today keeps its time, so it is refused until that time has come', async () => {
+      const morning = '2027-01-01T22:00:00Z' // 9 am on the 2nd
+      const meal = await me.log({ ...dinner, slot: 'snack', date: 'yesterday', time: '23:50' }, morning)
+      for (const date of ['today', '2027-01-02']) {
+        const r = await me.call('update_meal', { meal_id: meal.id, date }, morning)
+        expect(r.isError).toBe(true)
+        expect(r.text).toMatch(/^Not changed\. It isn't 23:50 yet today/)
+      }
+      expect(await me.mealsOn('yesterday', morning)).toEqual([meal])
+      // With a time that has come, or once it has come, it moves.
+      const sent = await me.call('update_meal', { meal_id: meal.id, date: 'today', time: '08:30' }, morning)
+      expect(sent.data?.meal, sent.text).toMatchObject({ date: '2027-01-02', time: '08:30' })
+      await me.call('update_meal', { meal_id: meal.id, date: 'yesterday', time: '23:50' }, morning)
+      const late = await me.call('update_meal', { meal_id: meal.id, date: 'today' }, '2027-01-02T12:55:00Z') // 11:55 pm
+      expect(late.data?.meal, late.text).toMatchObject({ date: '2027-01-02', time: '23:50' })
+    })
+
     it('a new share needs the new numbers too, so the two never disagree', async () => {
       const meal = await me.log({ ...dinner, share: { ate: 1, of: 4 } })
       const alone = await me.call('update_meal', { meal_id: meal.id, share: { ate: 2, of: 4 } })
@@ -361,6 +438,37 @@ describe.skipIf(!env)('meal logging against local Supabase', () => {
       await me.call('set_nutrition_targets', { fat_g: null })
       expect(await shown()).toMatchObject({ kcal: 2200, protein_g: 170, carbs_g: 220, fat_g: null })
       expect((await me.call('set_nutrition_targets', {})).isError).toBe(true)
+    })
+
+    it('F13, F14: changes to different numbers at the same instant both stick', async () => {
+      const set = (args: Args) => (extra: Partial<McpDeps>) => me.call('set_nutrition_targets', args, SAT_1PM, extra)
+      const both = async (...changes: Args[]) => {
+        const results = await atOnce('targetsUpTo', changes.map(set))
+        expect(results.map(r => r.isError), results.map(r => r.text).join('\n')).toEqual(changes.map(() => false))
+      }
+      // No targets at all yet.
+      await both({ kcal: 2000 }, { protein_g: 150 })
+      expect(await shown()).toMatchObject({ kcal: 2000, protein_g: 150, carbs_g: null, fat_g: null })
+      // Already changed today, with one taken off.
+      await both({ kcal: null }, { protein_g: 160 }, { fat_g: 70 })
+      expect(await shown()).toMatchObject({ kcal: null, protein_g: 160, carbs_g: null, fat_g: 70 })
+    })
+
+    it('F14: the first changes of a day, at the same instant, both stick and keep the rest from earlier', async () => {
+      await me.call('set_nutrition_targets', { kcal: 2500, protein_g: 150, carbs_g: 250, fat_g: 80 }, '2026-12-30T02:00:00Z')
+      const results = await atOnce('targetsUpTo', [{ kcal: 2000 }, { protein_g: 170 }, { fat_g: null }]
+        .map(args => extra => me.call('set_nutrition_targets', args, SAT_1PM, extra)))
+      expect(results.map(r => r.isError)).toEqual([false, false, false])
+      expect(await shown()).toEqual({ kcal: 2000, protein_g: 170, carbs_g: 250, fat_g: null, from: '2027-01-02' })
+      expect((await me.call('nutrition_summary', { date: 'yesterday' })).data.day.targets).toMatchObject({ kcal: 2500, protein_g: 150, carbs_g: 250, fat_g: 80 })
+    })
+
+    it.each([['protein_g', 'protein'], ['carbs_g', 'carbs'], ['fat_g', 'fat']])('F15: refuses an impossible %s target and keeps the old one', async (key, name) => {
+      await me.call('set_nutrition_targets', { [key]: 1000 })
+      const r = await me.call('set_nutrition_targets', { [key]: 20000 })
+      expect(r.isError).toBe(true)
+      expect(r.text).toMatch(new RegExp(`^Not saved.*${name} target.*1,000 g`))
+      expect(await shown()).toMatchObject({ [key]: 1000 })
     })
 
     it('works with only a protein target', async () => {
@@ -665,6 +773,28 @@ describe.skipIf(!env)('meal logging against local Supabase', () => {
       }
     })
 
+    it('a null character never reaches the database, so it cannot fail there and be logged', async () => {
+      const marker = `zzfood${randomBytes(6).toString('hex')}`
+      const odd = `${marker}\u0000 pie`
+      const clean = `${marker} pie`
+      const words = { dish: odd, description: odd, items: [{ ...chicken, name: odd, amount: odd }] }
+      const saved = { dish: clean, description: clean, items: [{ ...chicken, name: clean, amount: clean }] }
+      const logged = await me.call('log_meal', { ...dinner, ...words })
+      const other = await me.log({ ...dinner, slot: 'lunch' })
+      const changed = await me.call('update_meal', { meal_id: other.id, ...words })
+      for (const log of ['postgres.log', 'postgrest.log', 'proxy.log'].map(f => path.join(LOCALDB, f)).filter(existsSync)) {
+        expect(readFileSync(log, 'utf8').includes(marker), log).toBe(false)
+      }
+      for (const r of [logged, changed]) {
+        expect(r.isError, r.text).toBe(false)
+        expect(r.data.meal).toMatchObject(saved)
+      }
+      // Nothing but null characters is the same as empty.
+      const empty = await me.call('log_meal', { ...dinner, dish: '\u0000' })
+      expect(empty.isError).toBe(true)
+      expect(empty.text).toMatch(/^Not saved.*dish needs a name/)
+    })
+
     it('N9: the privacy page covers food', () => {
       const text = renderToStaticMarkup(createElement(PrivacyPage)).replace(/<[^>]+>/g, ' ')
       expect(text).toMatch(/Your meals/)
@@ -693,7 +823,7 @@ describe.skipIf(!env)('meal logging against local Supabase', () => {
     it('the instructions cover the journeys, and stay short', async () => {
       const { instructions } = await rpc(me.token, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } }, deps)
       for (const [journey, says] of Object.entries({
-        'I1, I6 read back and wait for a yes': /read .*back.*yes/i,
+        'I1, I6 read back and wait for a yes': /before saving a meal, read back .*get a yes/i,
         'I2 the words beat the photo': /beats the photo/i,
         'I4 labels': /label/i,
         'I5 share': /share/i,

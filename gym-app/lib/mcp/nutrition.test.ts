@@ -42,6 +42,13 @@ describe('meal limits', () => {
     expect(food.mealIssues({ ...ok, items: [item({ amount: ' ' })] })[0]).toMatch(/amount/)
   })
 
+  it('1,000 g of protein, carbs or fat at most in one item', () => {
+    for (const key of ['protein_g', 'carbs_g', 'fat_g'] as const) {
+      expect(food.mealIssues({ ...ok, items: [item({ [key]: 1000 })] }), key).toEqual([])
+      expect(food.mealIssues({ ...ok, items: [item(), item({ name: 'Peas', [key]: 1000.1 })] })[0], key).toMatch(/Peas.*1,000\.1 g.*1,000 g/)
+    }
+  })
+
   it('an estimate needs a confidence; a meal all from labels does not', () => {
     expect(food.mealIssues({ ...ok, confidence: null })[0]).toMatch(/confidence/)
     expect(food.mealIssues({ ...ok, confidence: null, items: [item({ from_label: true })] })).toEqual([])
@@ -66,6 +73,16 @@ describe('target limits', () => {
     expect(food.targetIssues({ ...none, kcal: 1199 })[0]).toMatch(/1,200/)
     expect(food.targetIssues({ ...none, kcal: 6001 })[0]).toMatch(/6,000/)
     expect(food.targetIssues({ ...none, protein_g: -1 })[0]).toMatch(/protein/)
+  })
+})
+
+describe('target grams', () => {
+  it('1,000 g a day at most, for each of protein, carbs and fat', () => {
+    const none = { kcal: null, protein_g: null, carbs_g: null, fat_g: null }
+    for (const key of ['protein_g', 'carbs_g', 'fat_g'] as const) {
+      expect(food.targetIssues({ ...none, [key]: 1000 }), key).toEqual([])
+      expect(food.targetIssues({ ...none, [key]: 1001 })[0], key).toMatch(/1,001 g.*1,000 g/)
+    }
   })
 })
 

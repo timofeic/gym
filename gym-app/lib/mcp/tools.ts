@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import * as logic from './logic'
 import type { Exercise, LocalDate } from './logic'
 import * as food from './nutrition'
@@ -28,6 +29,16 @@ export type MealItemInput = food.Totals & { name: string; amount: string; from_l
 export type MealInput = {
   slot: food.Slot; dish: string; items: MealItemInput[]
   date?: string; time?: string; description?: string | null; confidence?: food.Confidence | null; share?: food.Share | null
+}
+
+/** Trimmed, without null characters: Postgres can't store them, and logs the text it refuses. */
+const cleanText = (text: string) => text.replaceAll('\u0000', '').trim()
+
+/** The same id for the same person, meal and try, so the database itself lets only one of several identical saves in. */
+function mealIdFor(userId: string, key: string, attempt: number) {
+  const hex = createHash('sha256').update(JSON.stringify([userId, key, attempt])).digest('hex')
+  // Marked as a version 8 (custom) UUID.
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`
 }
 
 const NO_MEAL = "Couldn't find that meal. Use meals_on_date to get its id."
@@ -954,7 +965,7 @@ export class GymTools {
 
   private cleanItems(items: MealItemInput[]): food.MealItem[] {
     return items.map(i => ({
-      name: i.name.trim(), amount: i.amount.trim(),
+      name: cleanText(i.name), amount: cleanText(i.amount),
       kcal: i.kcal, protein_g: i.protein_g, carbs_g: i.carbs_g, fat_g: i.fat_g, from_label: i.from_label === true,
     }))
   }
@@ -1001,20 +1012,25 @@ export class GymTools {
       const time = input.time?.trim() ? this.mealTime(input.time, day.date, tz) : { time: this.usualTime(input.slot, day.date, tz) }
       if (time.error) return problem(`Not saved. ${time.error}`)
       const items = this.cleanItems(input.items)
-      const meal = { dish: input.dish.trim(), items, confidence: input.confidence ?? null, share: input.share ?? null }
+      const meal = { dish: cleanText(input.dish), items, confidence: input.confidence ?? null, share: input.share ?? null }
       const issues = food.mealIssues(meal)
       if (issues.length) return problem(`Not saved. ${issueText(issues)}.`)
 
-      if (!input.secondOne) {
-        const same = (await this.repo.mealsBetween(day.date, day.date))
-          .find(m => food.isRepeat({ date: day.date, slot: input.slot, dish: meal.dish, items }, { ...m, date: m.eaten_on }))
-        if (same) return problem(`Not saved. This meal is already there for ${this.dayName(day.date, tz, true)}, with the same numbers. Ask if they had it twice; if so, call log_meal again with second_one true.\n${this.mealText(same)}`)
-      }
-      const row = await this.repo.insertMeal({
-        eaten_on: day.date, eaten_time: time.time, slot: input.slot, dish: meal.dish, description: input.description?.trim() || null,
+      const row: NewMeal = {
+        eaten_on: day.date, eaten_time: time.time, slot: input.slot, dish: meal.dish, description: cleanText(input.description ?? '') || null,
         items, confidence: meal.confidence, share_ate: meal.share?.ate ?? null, share_of: meal.share?.of ?? null,
-      })
-      return ok(`Saved for ${this.dayName(row.eaten_on, tz, true)}. ${this.mealText(row)}${await this.dayAfter(row.eaten_on, tz)}`, { meal: this.mealData(row) })
+      }
+      const asked = { ...row, date: day.date }
+      let saved: MealRow | null = null
+      // A taken id means the same meal was saved a moment ago, so look again. If
+      // that meal has since been changed into another, it isn't a repeat: use the next id.
+      for (let attempt = 0; !saved; attempt++) {
+        const same = input.secondOne ? undefined
+          : (await this.repo.mealsBetween(day.date, day.date)).find(m => food.isRepeat(asked, { ...m, date: m.eaten_on }))
+        if (same) return problem(`Not saved. This meal is already there for ${this.dayName(day.date, tz, true)}, with the same numbers. Ask if they had it twice; if so, call log_meal again with second_one true.\n${this.mealText(same)}`)
+        saved = await this.repo.insertMeal(input.secondOne ? row : { ...row, id: mealIdFor(this.repo.userId, food.repeatKey(asked), attempt) })
+      }
+      return ok(`Saved for ${this.dayName(saved.eaten_on, tz, true)}. ${this.mealText(saved)}${await this.dayAfter(saved.eaten_on, tz)}`, { meal: this.mealData(saved) })
     })
   }
 
@@ -1046,14 +1062,15 @@ export class GymTools {
         if (day.error) return problem(`Not changed. ${day.error}`)
         patch.eaten_on = day.date
       }
-      if (input.time?.trim()) {
-        const time = this.mealTime(input.time, patch.eaten_on ?? old.eaten_on, tz)
+      if (input.time?.trim() || patch.eaten_on) {
+        // A new day keeps the old time, which may not have come yet today.
+        const time = this.mealTime(input.time?.trim() || old.eaten_time.slice(0, 5), patch.eaten_on ?? old.eaten_on, tz)
         if (time.error) return problem(`Not changed. ${time.error}`)
-        patch.eaten_time = time.time
+        if (input.time?.trim()) patch.eaten_time = time.time
       }
       if (input.slot) patch.slot = input.slot
-      if (input.dish !== undefined) patch.dish = input.dish.trim()
-      if (input.description !== undefined) patch.description = input.description?.trim() || null
+      if (input.dish !== undefined) patch.dish = cleanText(input.dish)
+      if (input.description !== undefined) patch.description = cleanText(input.description ?? '') || null
       if (input.items) patch.items = this.cleanItems(input.items)
       if (input.confidence) patch.confidence = input.confidence
       const oldShare = this.shareOf(old)
@@ -1092,10 +1109,11 @@ export class GymTools {
       const today = this.today(tz)
       if (food.NUTRIENTS.every(k => input[k] === undefined)) return problem('Not saved. Give at least one of kcal, protein_g, carbs_g or fat_g.')
       const old = food.targetOn(await this.repo.targetsUpTo(today, 1), today)
+      const changes: Partial<food.Targets> = Object.fromEntries(food.NUTRIENTS.filter(k => input[k] !== undefined).map(k => [k, input[k]]))
       const next = Object.fromEntries(food.NUTRIENTS.map(k => [k, input[k] === undefined ? old?.[k] ?? null : input[k]])) as food.Targets
       const issues = food.targetIssues(next)
       if (issues.length) return problem(`Not saved. ${issueText(issues)}.`)
-      const row = await this.repo.saveTargets(today, next)
+      const row = await this.repo.saveTargets(today, next, changes)
       return ok(`Saved. Daily targets from today (${today}): ${food.describeNumbers(row) || 'none'}. Earlier days keep the targets they had. They're a guide, not medical advice.`, { targets: this.targetsData(row) })
     })
   }

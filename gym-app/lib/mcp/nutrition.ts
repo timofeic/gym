@@ -4,6 +4,8 @@ import { isoDate, normalizeName, parseIsoDate, round1 } from './logic'
 // screen will need the same rules: keep the two in step.
 
 export const MEAL_LIMITS = { items: 30, kcal: 5000 } as const
+/** The most protein, carbs or fat in one item, and in a daily target. Generous: it's there to catch typos. */
+export const MAX_GRAMS = 1000
 export const KCAL_TARGET = [1200, 6000] as const
 
 export const SLOTS = ['breakfast', 'lunch', 'dinner', 'snack'] as const
@@ -47,7 +49,12 @@ export function mealIssues(meal: { dish: string; items: MealItem[]; confidence: 
     const name = item.name.trim() || `item ${n + 1}`
     if (!item.name.trim()) issues.push(`item ${n + 1} needs a name`)
     if (!item.amount.trim()) issues.push(`${name} needs an amount, like "200 g" or "1 slice"`)
-    for (const k of NUTRIENTS) if (!(item[k] >= 0)) issues.push(`${name}: ${NAMES[k]} can't be negative`)
+    for (const k of NUTRIENTS) {
+      if (!(item[k] >= 0)) issues.push(`${name}: ${NAMES[k]} can't be negative`)
+      else if (k !== 'kcal' && item[k] > MAX_GRAMS) {
+        issues.push(`${name}: ${num(item[k])} ${UNITS[k]} is too much, one item can have ${num(MAX_GRAMS)} g at most: check the number, and that it's in grams`)
+      }
+    }
   })
   const kcal = meal.items.reduce((sum, i) => sum + i.kcal, 0)
   if (kcal > MEAL_LIMITS.kcal) {
@@ -68,7 +75,12 @@ export function targetIssues(t: Targets): string[] {
   } else if (t.kcal !== null && t.kcal > hi) {
     issues.push(`a target over ${num(hi)} kcal a day is more than Gym saves: check the number is in kcal, not kilojoules`)
   }
-  for (const k of NUTRIENTS) if (k !== 'kcal' && t[k] !== null && !(t[k] >= 0)) issues.push(`the ${NAMES[k]} target can't be negative`)
+  for (const k of NUTRIENTS) {
+    const grams = t[k]
+    if (k === 'kcal' || grams === null) continue
+    if (!(grams >= 0)) issues.push(`the ${NAMES[k]} target can't be negative`)
+    else if (grams > MAX_GRAMS) issues.push(`the ${NAMES[k]} target is ${num(grams)} g and Gym saves ${num(MAX_GRAMS)} g a day at most: check the number, and that it's in grams`)
+  }
   return issues
 }
 
@@ -123,14 +135,15 @@ export function averages(days: Day[]): { daysLogged: number; average: Totals | n
   }
 }
 
-/** The same meal twice: same day, slot, dish and numbers. */
-export function isRepeat(
-  a: { date: string; slot: Slot; dish: string; items: MealItem[] },
-  b: { date: string; slot: Slot; dish: string; items: MealItem[] },
-): boolean {
-  const [x, y] = [totalsOf(a.items), totalsOf(b.items)]
-  return a.date === b.date && a.slot === b.slot && normalizeName(a.dish) === normalizeName(b.dish) && NUTRIENTS.every(k => x[k] === y[k])
+type Repeatable = { date: string; slot: Slot; dish: string; items: MealItem[] }
+
+/** What makes two meals the same one twice: day, slot, dish and numbers. */
+export function repeatKey(m: Repeatable): string {
+  const totals = totalsOf(m.items)
+  return JSON.stringify([m.date, m.slot, normalizeName(m.dish), ...NUTRIENTS.map(k => totals[k])])
 }
+
+export const isRepeat = (a: Repeatable, b: Repeatable) => repeatKey(a) === repeatKey(b)
 
 // --- Words ------------------------------------------------------------------
 

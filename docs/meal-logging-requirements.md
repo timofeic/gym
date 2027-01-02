@@ -21,11 +21,11 @@ them here first, then in the code.
 | F3 | Work out meal and day totals from the items itself, never trust a total sent to it | I1, I9 |
 | F4 | Accept exact numbers from a label and keep them unchanged | I4 |
 | F5 | Record the person's share of a bigger dish, and count only that share | I2, I5 |
-| F6 | Take today, yesterday, a day name or a date, in the person's timezone; refuse a future date | I7 |
+| F6 | Take today, yesterday, a day name or a date, in the person's timezone; refuse a future date, or a time today that hasn't come yet, when logging or changing a meal | I7 |
 | F7 | Return enough about a past meal for Claude to log it again with the same numbers | I8 |
 | F8 | Tell Claude to read the meal back and get a yes before saving, and to ask a question first only when the answer would change the numbers a lot | I1, I6 |
-| F9 | Spot an exact repeat (same day, slot, dish and numbers) and ask before saving a second one | Connector test |
-| F10 | Refuse impossible input with a message that says what to fix: no items, negative numbers, over 30 items, over 5,000 kcal in one meal | Connector test |
+| F9 | Spot an exact repeat (same day, slot, dish and numbers) and ask before saving a second one, even when the same save arrives several times at once | Connector test |
+| F10 | Refuse impossible input with a message that says what to fix: no items, negative numbers, over 30 items, over 5,000 kcal in one meal, over 1,000 g of protein, carbs or fat in one item | Connector test |
 
 ### Fixing
 
@@ -40,7 +40,7 @@ them here first, then in the code.
 | - | - | - |
 | F13 | Save daily targets for calories, protein, carbs and fat; any of them can be left out | I11 |
 | F14 | Apply a new target from that day on and keep the old one for earlier days | I13 |
-| F15 | Refuse a calorie target under 1,200 or over 6,000 a day, with a clear reason | I11, connector test |
+| F15 | Refuse a calorie target under 1,200 or over 6,000 a day, or a protein, carbs or fat target over 1,000 g a day, with a clear reason | I11, connector test |
 | F16 | Show a day: meals, totals, targets, and what's left or over | I12 |
 | F17 | Show a week: each day against its own target, the average over logged days only, and how many days have nothing logged | I13 |
 | F18 | Work without targets: show totals and say none are set | I12 |
