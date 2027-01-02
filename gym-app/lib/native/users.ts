@@ -77,7 +77,8 @@ export function supabaseUserStore(url: string, serviceRoleKey: string): UserStor
       // exercises, so nothing still points at an exercise when it goes (the
       // database refuses to delete an exercise a goal uses). Built-in
       // exercises (user_id null) are never touched. Body measurements,
-      // sessions and linked accounts go with the user row (on delete cascade).
+      // meals, nutrition targets, sessions and linked accounts go with the user
+      // row (on delete cascade).
       const app = db.schema('public')
       const steps = [
         () => app.from('workouts').delete().eq('user_id', userId),

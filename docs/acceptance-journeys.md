@@ -108,3 +108,96 @@ Design: [goals-and-diet.md](goals-and-diet.md).
   achieved.
 - **H7 Only my data.** A second account sees none of the first account's
   goals or measurements, in the app or through the connector.
+
+## I. Meal logging and macros (Phase 2)
+
+Design: [goals-and-diet.md](goals-and-diet.md). Requirements:
+[meal-logging-requirements.md](meal-logging-requirements.md). Written before
+the build. I1 to I14 are done in Claude with the Gym connector and ship first.
+I15 to I17 are the iPhone Food screen and ship after.
+
+How to run them:
+
+- Type the words as a person would, in a real Claude chat with the connector
+  on. Don't name tools or ids. After each save, start a **new chat** and ask
+  what was eaten, so the answer comes from Gym and not from the chat.
+- Use two test accounts on a test database, never a real person's log.
+- Claude's estimates vary, so each journey says how close is close enough.
+  Sums are not estimates: totals must equal the items added up, to within 1
+  (rounding).
+
+### Logging
+
+- **I1 Log from a photo.** Weigh out a plate: 200 g cooked chicken breast,
+  150 g cooked white rice, 100 g broccoli (about 560 kcal, 68 g protein). Send
+  a photo of it with a fork beside it and "log my lunch". Claude names the
+  dish, lists each item with an amount, gives calories, protein, carbs and
+  fat, and says how sure it is. Nothing is saved until "yes". After "yes", a
+  new chat asked "what did I have for lunch today?" gives the same dish, items
+  and numbers. Calories and protein are within 30% of the weighed plate.
+- **I2 Photo plus a note.** Send a photo of a curry with "mum's lamb curry,
+  I only ate half". The saved meal is called lamb curry and holds half of
+  what's on the plate. The note wins over the photo where they disagree.
+- **I3 Log from words.** "For dinner I had 200 g of cooked chicken breast and
+  150 g of cooked white rice." Saved after "yes" as today's dinner with two
+  items. Calories are within 15% of 525 and protein within 15% of 66 g.
+- **I4 Log from a label.** "Protein bar, 210 calories, 20 protein, 22 carbs,
+  7 fat." Those exact numbers are saved, not a fresh estimate.
+- **I5 My share of a family meal.** "We made a lasagne for four and I had one
+  serve, here's what went in: ..." Only the one serve counts towards the day,
+  and the saved meal says it was one of four.
+- **I6 One reply is enough.** For I1 to I5, a clear photo or description takes
+  one message to send and one reply to save. Claude asks a question first only
+  when the answer would change the numbers a lot (it can't tell what the food
+  is, or how much was eaten), and asks one at a time.
+  "Yes, but make it half the rice" corrects and saves in that one reply.
+- **I7 Right day, right meal.** "Last night I had two slices of pizza" is saved
+  as yesterday's dinner. A snack at 11:30 pm counts for that day in the
+  person's timezone, not the next one. A meal dated in the future is refused
+  with a clear message.
+- **I8 Same again.** "Same breakfast as yesterday" reads back yesterday's
+  breakfast and saves a copy for today after "yes", with the same numbers.
+
+### Fixing
+
+- **I9 Fix a meal.** "Lunch was actually 300 g of chicken." Claude says what
+  will change, and after "yes" the item, the meal total and the day's total
+  all go up to match. There's still one lunch, not two.
+- **I10 Delete a meal.** "Delete today's snack." Claude names the meal and waits
+  for "yes". Saying "no" leaves it. After "yes" it's gone and the day's total
+  drops by that amount. With two snacks that day, Claude asks which one.
+
+### Targets and how I'm tracking
+
+- **I11 Set targets from a goal.** With a goal of 80 kg by 1 April and a recent
+  weight on record, "set my daily calories and macros for my goal". Claude
+  uses the goal and weight already in Gym, explains the numbers in a sentence
+  or two, and saves calories, protein, carbs and fat after "yes". "Make it
+  2,200 calories and 170 protein" saves those two exact numbers. A target
+  under 1,200 calories a day is refused with a clear reason.
+- **I12 How's today going?** Target 2,200 kcal and 170 g protein, with meals of
+  500 kcal / 40 g and 700 kcal / 50 g logged. "How am I going today?" says
+  1,200 eaten and 1,000 left, 90 g protein eaten and 80 g left. With no
+  targets set, it gives the totals and says there are no targets yet.
+- **I13 How's my week?** With meals on 5 of the last 7 days, "how was my eating
+  over the last 7 days?" gives the average for the days logged, compares it
+  with the targets, and says 2 days have nothing logged. Those days never
+  count as zero calories. After a target change part way through, days before
+  the change are still compared with the old target, and that day onwards with
+  the new one.
+- **I14 Only my data.** The second account asks "what did I eat today?" and "what
+  are my targets?" and sees none of the first account's meals or targets. It
+  can't change or delete them either. Deleting an account removes its meals
+  and targets. Food photos aren't stored anywhere in Gym.
+
+### iPhone Food screen (after the Claude part)
+
+- **I15 Today.** Food shows today's calories, protein, carbs and fat against
+  the targets, and today's meals. The numbers match what Claude says for I12.
+  A meal logged in Claude shows when the app comes back to the front.
+- **I16 Look closer, fix and delete.** Tap a meal to see its items and how sure the
+  estimate was. Change an amount or delete the meal (after a confirm): the
+  day's totals update, and Claude gives the new numbers.
+- **I17 Week.** The last 7 days show each day against the target that applied
+  that day. Days with nothing logged look empty, not like zero. With no meals
+  or no targets at all, the screen says how to log one in Claude.

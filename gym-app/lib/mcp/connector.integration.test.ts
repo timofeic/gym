@@ -291,10 +291,10 @@ describe.skipIf(!env)('gym connector against local Supabase', () => {
       const tools = body.result.tools as { name: string; title?: string; annotations: Record<string, unknown> }[]
       const byName = Object.fromEntries(tools.map(t => [t.name, t]))
       expect(Object.keys(byName).sort()).toEqual([
-        'add_category', 'add_exercise', 'change_workout_date', 'delete_goal', 'delete_measurement', 'delete_workout', 'exercise_history',
-        'goal_progress', 'list_categories', 'list_exercises', 'list_goals', 'log_measurement', 'log_workout', 'measurements',
-        'merge_workouts', 'recent_workouts', 'remove_workout_entry', 'set_goal', 'suggest_next_weight',
-        'update_exercise', 'update_goal', 'update_measurement', 'update_workout_entry', 'weekly_sets_per_muscle', 'workouts_on_date',
+        'add_category', 'add_exercise', 'change_workout_date', 'delete_goal', 'delete_meal', 'delete_measurement', 'delete_workout', 'exercise_history',
+        'goal_progress', 'list_categories', 'list_exercises', 'list_goals', 'log_meal', 'log_measurement', 'log_workout', 'meals_on_date', 'measurements',
+        'merge_workouts', 'nutrition_summary', 'recent_workouts', 'remove_workout_entry', 'set_goal', 'set_nutrition_targets', 'suggest_next_weight',
+        'update_exercise', 'update_goal', 'update_meal', 'update_measurement', 'update_workout_entry', 'weekly_sets_per_muscle', 'workouts_on_date',
       ])
       for (const t of tools) {
         expect(t.title, t.name).toBeTruthy()

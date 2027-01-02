@@ -40,14 +40,25 @@ Built: migration `20261228_goals_measurements.sql`, the connector tools
 
 ## Phase 2: meal logging and macros
 
-- `meals`: when, slot (breakfast, lunch, dinner, snack), dish name,
-  description, items (name, amount, kcal, protein, carbs, fat), totals,
-  confidence, plan slot it came from (Phase 3) or off plan.
-- Daily targets for calories and protein/carbs/fat, set by Claude from the
-  person's goals.
+The Claude part is built: migration `20270102_meals_nutrition.sql` and the
+connector tools ([connector.md](connector.md)). The iPhone Food screen is not
+built yet. Requirements:
+[meal-logging-requirements.md](meal-logging-requirements.md). Acceptance:
+journeys I1 to I17 in [acceptance-journeys.md](acceptance-journeys.md).
+
+- `meals`: the day and time on the person's own clock, slot (breakfast, lunch,
+  dinner, snack), dish name, description, items (name, amount, kcal, protein,
+  carbs, fat, from a label or not), confidence, and the share of a bigger dish
+  (1 of 4). The items are a list inside the meal's row, so a meal and its items
+  are always saved together or not at all. Totals aren't stored: they're added
+  up from the items each time. The plan slot a meal came from waits for Phase 3.
+- `nutrition_targets`: daily calories, protein, carbs and fat with the day they
+  start, set by Claude from the person's goals. A change applies from that day
+  on; earlier days keep the targets they had.
 - Tools: `log_meal`, `update_meal`, `delete_meal`, `meals_on_date`,
-  `nutrition_summary` (day or week vs targets), `set_nutrition_targets`.
-- iPhone: Food screen with today's totals vs targets and the week.
+  `nutrition_summary` (day or last 7 days vs targets), `set_nutrition_targets`.
+- iPhone (to build): Food screen with today's totals vs targets and the week.
+  Same rules as `gym-app/lib/mcp/nutrition.ts`.
 
 ## Phase 3: household, recipes, weekly plan
 

@@ -16,6 +16,7 @@ const CAN_DO = [
   'Read your workouts, exercises and categories',
   'Log workouts, and change, merge or delete them',
   'Add exercises and categories, and edit your exercises',
+  'Read your meals and nutrition targets, log, change or delete meals, and set targets',
 ]
 const CANNOT_DO = ['Delete exercises or categories', 'See anyone else’s data']
 
